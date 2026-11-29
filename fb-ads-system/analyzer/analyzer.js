@@ -1618,7 +1618,8 @@ async function main() {
         // is_group_rep o giua, Mongo phai FETCH toan bo doc cua filter de
         // loc dai dien (nganh Khac 145k doc -> dem khong xong).
         // 20/11 (fix cham nganh): sync key theo create-indexes.js — chen creative_rank len thu 3 (kieu PR #46).
-        { key: { industry: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_industry_rep_start" },
+        // 29/11: sync key theo create-indexes.js — append estimated_spend (dem nganh+spend covered).
+        { key: { industry: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1, estimated_spend: 1 }, name: "idx_industry_rep_start" },
         // 26/11: sync key theo create-indexes.js — chen creative_rank thu 3, start_date truoc last_seen (dem spend covered).
         { key: { estimated_spend: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_spend_tier_rep_start" },
         { key: { scaling_level: 1, is_group_rep: 1, last_seen: -1, start_date: -1 }, name: "idx_scaling_rep_start" },
@@ -1643,7 +1644,8 @@ async function main() {
         // combo 20-35s) du count da nhanh.
         // 16/11: dua creative_rank len thu 2 (bound duoc rank) — key cu bi planner bo qua, dem timeout 30s.
         { key: { is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_group_rep_last_seen_start" },
-        { key: { 'filter_signals.is_new_ad': 1, is_group_rep: 1, countries_lower: 1, start_date: -1 }, name: "idx_new_ad_rep_country_start" },
+        // 29/11: sync key theo create-indexes.js — append creative_rank + last_seen (dem nuoc+Ad moi covered).
+        { key: { 'filter_signals.is_new_ad': 1, is_group_rep: 1, countries_lower: 1, start_date: -1, creative_rank: 1, last_seen: -1 }, name: "idx_new_ad_rep_country_start" },
         { key: { image_keys: 1 }, name: "idx_image_keys" },
         { key: { video_keys: 1 }, name: "idx_video_keys" },
         { key: { page_name_lower: 1, score: -1 }, name: "idx_page_lower_score" },
