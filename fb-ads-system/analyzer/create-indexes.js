@@ -95,7 +95,10 @@ const INDEXES = [
   // key cu khong bound duoc dieu kien an phim $in [0,1] nen dem/list nganh
   // mot minh FETCH tung doc de loc rank (Lam dep 15-30s, Thoi trang
   // 10-25s ngay 20/11). Cung ten, khac key -> deploy PHAI dropIndex truoc.
-  { key: { industry: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: 'idx_industry_rep_start' },
+  // 29/11: append estimated_spend vao cuoi — dem nganh+spend (Lam dep+HIGH
+  // 117,5s ngay 29/11) covered duoc, khong FETCH. Prefix giu nguyen nen
+  // dem nganh mot minh (#57) khong doi. Deploy PHAI dropIndex truoc.
+  { key: { industry: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1, estimated_spend: 1 }, name: 'idx_industry_rep_start' },
   // 26/11: chen creative_rank thu 3 + dua start_date truoc last_seen — key cu
   // thieu creative_rank nen dem spend phai FETCH tung doc de loc rank (cung
   // benh idx_industry_rep_start truoc #53). Key moi dem covered COUNT_SCAN,
@@ -249,7 +252,10 @@ const INDEXES = [
   // Xoa luon idx_group_rep_start_date o tren (planner da chon no
   // truoc tien, gay FETCH).
   { key: { is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: 'idx_group_rep_last_seen_start' },
-  { key: { 'filter_signals.is_new_ad': 1, is_group_rep: 1, countries_lower: 1, start_date: -1 }, name: 'idx_new_ad_rep_country_start' },
+  // 29/11: append creative_rank + last_seen vao cuoi — dem 1 nuoc + Ad moi
+  // (VN+new_ads 92,6s ngay 29/11, planner FETCH 158.680 doc) covered duoc.
+  // Prefix + start_date giu nguyen. Deploy PHAI dropIndex truoc.
+  { key: { 'filter_signals.is_new_ad': 1, is_group_rep: 1, countries_lower: 1, start_date: -1, creative_rank: 1, last_seen: -1 }, name: 'idx_new_ad_rep_country_start' },
   // Đếm media usage: cùng file re-sign vẫn chung image_keys/video_keys.
   { key: { image_keys: 1 }, name: 'idx_image_keys' },
   { key: { video_keys: 1 }, name: 'idx_video_keys' },
