@@ -127,14 +127,18 @@ function canonicalizeCountryValue(raw) {
 // ad đã có nhãn Meta (kể cả 'us' cho ad tiếng Việt nhắm kiều bào) giữ nguyên.
 // Suy ra 'vn' khi có tín hiệu tiếng Việt đủ mạnh:
 //   - domain .vn, hoặc giá tiền VND (số + ₫/đ/VNĐ),
-//   - hoặc >= 3 ký tự dấu đặc trưng tiếng Việt (dấu mũ/nón/móc/nặng mà
-//     tiếng Pháp/Tây Ban Nha không dùng: ắ ộ ự ả ...),
-//   - hoặc >= 1 ký tự dấu đặc trưng + >= 1 cụm từ bán hàng tiếng Việt,
+//   - hoặc >= 3 ký tự dấu MẠNH đặc trưng tiếng Việt (dấu mũ/nón/móc/nặng
+//     mà tiếng Pháp/Tây Ban Nha/Bồ Đào Nha không dùng: ắ ộ ự ả ...),
+//   - hoặc >= 1 ký tự dấu mạnh + >= 1 cụm từ bán hàng tiếng Việt,
 //   - hoặc >= 2 cụm từ bán hàng tiếng Việt khác nhau.
+// Dấu YẾU ã/õ tách riêng, không bao giờ tự kích hoạt: Bồ Đào Nha dùng
+// 2 dấu này rất nhiều (mãe, milhões, união) nên trước đây ad tiếng Bồ
+// bị đếm nhầm thành tiếng Việt (xác minh 29/11/2026, ad "Ns-rk-09").
 // Kết quả suy luận luôn đánh dấu country_inferred=true để phân biệt với
 // nhãn Meta. migrate-analyzer-fields.cjs có bản copy giống hệt (dùng
 // normalizeText thay cho normalize): đổi quy tắc thì đổi cả 2 chỗ.
-const VIETNAMESE_MARK_CHARS = /[ăắằẳẵặấầẩẫậđếềểễệốồổỗộớờởỡợứừửữựảãạẻẽẹỉĩịỏõọủũụỷỹỵ]/g;
+const VIETNAMESE_STRONG_MARK_CHARS = /[ăắằẳẵặấầẩẫậđếềểễệốồổỗộớờởỡợứừửữựảạẻẽẹỉĩịỏọủũụỷỹỵ]/g;
+const VIETNAMESE_WEAK_MARK_CHARS = /[ãõ]/g;
 const VIETNAMESE_MARKERS = [
   'mua ngay', 'giam gia', 'freeship', 'mien phi van chuyen', 'giao hang',
   'toan quoc', 'dat hang', 'lien he', 'chinh hang', 'bao hanh', 'gia chi',
@@ -152,8 +156,8 @@ function inferCountryFromVietnamese(ad, domain) {
   const dom = String(domain || ad.domain || extractDomain(ad.link) || '').toLowerCase();
   if (dom.endsWith('.vn')) return 'vn';
   if (VND_PRICE_RE.test(rawText)) return 'vn';
-  const marks = (rawText.match(VIETNAMESE_MARK_CHARS) || []).length;
-  if (marks >= 3) return 'vn';
+  const strongMarks = (rawText.match(VIETNAMESE_STRONG_MARK_CHARS) || []).length;
+  if (strongMarks >= 3) return 'vn';
   const stripped = stripDiacritics(rawText).toLowerCase();
   let hits = 0;
   for (const m of VIETNAMESE_MARKERS) {
@@ -164,7 +168,7 @@ function inferCountryFromVietnamese(ad, domain) {
       if (new RegExp(`(^|[^\\p{L}\\p{N}])${esc}($|[^\\p{L}\\p{N}])`, 'u').test(stripped)) hits++;
     }
   }
-  if ((marks >= 1 && hits >= 1) || hits >= 2) return 'vn';
+  if ((strongMarks >= 1 && hits >= 1) || hits >= 2) return 'vn';
   return null;
 }
 // Các nước có bộ lọc riêng trên FE (27/11/2026): VN + Thái Lan +
@@ -184,9 +188,39 @@ function isOtherCountry(countriesLower) {
 // block Lào nên phải bắt riêng; ៛/฿ nằm trong block Khmer/Thái), mã điện
 // thoại +855/+66/+856. Chỉ chạy khi countries_lower RỖNG (không ghi đè
 // nhãn Meta), kết quả đánh dấu country_inferred=true như suy luận VN.
+// Siết 29/11/2026 (phương án A): đếm script chỉ tính ký tự GỐC (bỏ dấu
+// tổ hợp \p{M}) + guard chiếm ưu thế — ad spam ghép nhiều ngôn ngữ chứa
+// hàng trăm dấu thanh Thái "๊" (U+0E4A) lặp lại từng bị gắn 'th' dù
+// text toàn chữ Tây Tạng/CJK/Ả Rập. Nhánh script chỉ gắn nhãn khi script
+// ĐNA thắng có >= 3 ký tự gốc VÀ không thua script phi-Latin khác nào
+// trong cùng text (Latin/tiếng Anh trộn không tính vào guard). Nhánh
+// giá/mã điện thoại giữ nguyên như cũ.
 const KHMER_SCRIPT_RE = /[\u1780-\u17FF]/g;
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/g;
 const LAO_SCRIPT_RE = /[\u0E80-\u0EFF]/g;
+const COMBINING_MARK_RE = /\p{M}/u;
+// Đếm ký tự gốc của 1 script: ký tự khớp block trừ dấu tổ hợp (\p{M}).
+// Khối dấu thanh lặp lại (vd "๊" U+0E4A trong ad spam) đếm = 0.
+function countBaseScriptChars(text, re) {
+  const matched = text.match(re) || [];
+  let n = 0;
+  for (const ch of matched) if (!COMBINING_MARK_RE.test(ch)) n++;
+  return n;
+}
+// Các script phi-Latin khác dùng cho guard chiếm ưu thế (không gồm
+// Latin: ad ĐNA thật trộn tiếng Anh là bình thường).
+const OTHER_SCRIPT_RES = [
+  /[\u4E00-\u9FFF\u3400-\u4DBF]/g, // CJK
+  /[\u0600-\u06FF]/g, // Arabic
+  /[\u0400-\u04FF]/g, // Cyrillic
+  /[\u0900-\u097F]/g, // Devanagari
+  /[\u0F00-\u0FFF]/g, // Tibetan
+  /[\u0590-\u05FF]/g, // Hebrew
+  /[\uAC00-\uD7AF]/g, // Hangul
+  /[\u0370-\u03FF]/g, // Greek
+  /[\u0980-\u09FF]/g, // Bengali
+  /[\u0B80-\u0BFF]/g, // Tamil
+];
 const SEA_PRICE_RES = [
   { code: 'kh', re: /\d[\d.,]*\s*(៛|KHR)(?!\p{L})/iu },
   { code: 'th', re: /\d[\d.,]*\s*(฿|THB)(?!\p{L})/iu },
@@ -206,11 +240,14 @@ function inferCountryFromSeaScript(ad, domain) {
   if (dom.endsWith('.th')) return 'th';
   if (dom.endsWith('.la')) return 'la';
   const counts = [
-    { code: 'kh', n: (rawText.match(KHMER_SCRIPT_RE) || []).length },
-    { code: 'th', n: (rawText.match(THAI_SCRIPT_RE) || []).length },
-    { code: 'la', n: (rawText.match(LAO_SCRIPT_RE) || []).length },
+    { code: 'kh', n: countBaseScriptChars(rawText, KHMER_SCRIPT_RE) },
+    { code: 'th', n: countBaseScriptChars(rawText, THAI_SCRIPT_RE) },
+    { code: 'la', n: countBaseScriptChars(rawText, LAO_SCRIPT_RE) },
   ].sort((a, b) => b.n - a.n);
-  if (counts[0].n >= 3) return counts[0].code;
+  if (counts[0].n >= 3) {
+    const otherMax = Math.max(0, ...OTHER_SCRIPT_RES.map((re) => countBaseScriptChars(rawText, re)));
+    if (counts[0].n >= otherMax) return counts[0].code;
+  }
   for (const { code, re } of SEA_PRICE_RES) {
     if (re.test(rawText)) return code;
   }
