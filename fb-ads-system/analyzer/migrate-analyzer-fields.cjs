@@ -148,7 +148,11 @@ function canonicalizeCountryValue(raw) {
 // inferCountryFromVietnamese trong analyzer.js (dùng normalizeText thay
 // cho normalize) — đổi quy tắc thì đổi cả 2 chỗ. CHỈ dùng khi
 // countries_lower RỖNG; không bao giờ ghi đè dữ liệu Meta thật.
-const VIETNAMESE_MARK_CHARS = /[ăắằẳẵặấầẩẫậđếềểễệốồổỗộớờởỡợứừửữựảãạẻẽẹỉĩịỏõọủũụỷỹỵ]/g;
+// Dấu YẾU ã/õ tách riêng, không bao giờ tự kích hoạt: Bồ Đào Nha dùng
+// 2 dấu này rất nhiều (mãe, milhões, união) nên trước đây ad tiếng Bồ
+// bị đếm nhầm thành tiếng Việt (xác minh 29/11/2026, ad "Ns-rk-09").
+const VIETNAMESE_STRONG_MARK_CHARS = /[ăắằẳẵặấầẩẫậđếềểễệốồổỗộớờởỡợứừửữựảạẻẽẹỉĩịỏọủũụỷỹỵ]/g;
+const VIETNAMESE_WEAK_MARK_CHARS = /[ãõ]/g;
 const VIETNAMESE_MARKERS = [
   'mua ngay', 'giam gia', 'freeship', 'mien phi van chuyen', 'giao hang',
   'toan quoc', 'dat hang', 'lien he', 'chinh hang', 'bao hanh', 'gia chi',
@@ -166,8 +170,8 @@ function inferCountryFromVietnamese(ad, domain) {
   const dom = String(domain || ad.domain || extractDomain(ad.link) || '').toLowerCase();
   if (dom.endsWith('.vn')) return 'vn';
   if (VND_PRICE_RE.test(rawText)) return 'vn';
-  const marks = (rawText.match(VIETNAMESE_MARK_CHARS) || []).length;
-  if (marks >= 3) return 'vn';
+  const strongMarks = (rawText.match(VIETNAMESE_STRONG_MARK_CHARS) || []).length;
+  if (strongMarks >= 3) return 'vn';
   const stripped = stripDiacritics(rawText).toLowerCase();
   let hits = 0;
   for (const m of VIETNAMESE_MARKERS) {
@@ -178,7 +182,7 @@ function inferCountryFromVietnamese(ad, domain) {
       if (new RegExp(`(^|[^\\p{L}\\p{N}])${esc}($|[^\\p{L}\\p{N}])`, 'u').test(stripped)) hits++;
     }
   }
-  if ((marks >= 1 && hits >= 1) || hits >= 2) return 'vn';
+  if ((strongMarks >= 1 && hits >= 1) || hits >= 2) return 'vn';
   return null;
 }
 
