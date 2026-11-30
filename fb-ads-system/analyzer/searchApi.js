@@ -897,6 +897,79 @@ function presetUsesFlag(presetName, q) {
     return keys.every((k) => q[k] === undefined || Number(q[k]) === FILTER_DEFAULTS[k]);
 }
 
+// ===== PRESET + TỪ KHÓA: MATCH CHỮ TRONG TẬP ỨNG VIÊN (30/11) =====
+// Lỗi cũ: có từ khóa thì ES cắt top-N ID theo relevance TOÀN KHO (sàn 1000,
+// trần 5000) rồi Mongo mới lọc preset trên tập đã cắt — ad thuộc preset
+// nhưng nằm ngoài top-N theo chữ bị rớt oan (đo live 30/11: DB có 8 ad Sẵn
+// sàng Scale chứa "gia dụng", web hiện 1; "dầu gội" + Scale/Bứt phá ra 0).
+// Đường mới (chỉ combo preset đường cờ + từ khóa): lấy tập ứng viên theo
+// query preset trước (tập nhỏ: Scale ~607, Bứt phá ~159, Ads mới ~61-83k),
+// rồi chạy ES text search có lọc ids theo tập đó với size = số ứng viên
+// (lấy đủ mọi hit trong tập, không còn trần relevance). ES doc _id ==
+// ad_archive_id (analyzer sync bulk với _id: ad_archive_id) nên ids query
+// khớp đúng tập ứng viên mà không phụ thuộc mapping field.
+const PRESET_KEYWORD_CANDIDATE_MAX = 150000;
+// Chunk khi gửi ID ứng viên vào ES: size mỗi request <= chunk (tránh vượt
+// index.max_result_window mặc định 10000); gộp hit các chunk theo _score.
+const PRESET_KEYWORD_ES_CHUNK = 10000;
+const FLAG_PRESET_NAMES = new Set(['new_ads', 'ready_to_scale', 'weekly_winner']);
+
+// Chỉ áp đường mới khi MỌI preset đều là preset đã biết VÀ đi đường cờ
+// (schema.flags + presetUsesFlag). Preset lạ hoặc đường tính trực tiếp
+// (có tuning param khác mặc định) -> giữ đường cũ 100%.
+function presetKeywordFirstPath(q, schemaFlags) {
+    if (!q || !schemaFlags) return false;
+    const list = normalizePresetNames(q.filter);
+    if (!list.length) return false;
+    return list.every((p) => FLAG_PRESET_NAMES.has(p) && presetUsesFlag(p, q));
+}
+
+// Gắn lọc ids (tập ứng viên) vào query text search ES, giữ nguyên phần
+// should/minimum_should_match và filter sẵn có (is_group_rep khi dedupeEs).
+function withIdsFilter(esQuery, ids) {
+    if (!esQuery || typeof esQuery !== 'object' || !esQuery.bool) return esQuery;
+    const bool = { ...esQuery.bool };
+    const filter = Array.isArray(bool.filter) ? [...bool.filter] : (bool.filter ? [bool.filter] : []);
+    filter.push({ ids: { values: (ids || []).map(String) } });
+    bool.filter = filter;
+    return { bool };
+}
+
+// Text search ES (strict -> token-AND như đường cũ) giới hạn trong tập ID
+// ứng viên. Mỗi chunk 1 request (song song), size = số ID của chunk nên
+// lấy đủ mọi hit trong tập; gộp hit theo _score giảm dần để giữ thứ hạng
+// relevance toàn cục cho esRank. Trả { ids, total } (total = tổng hit ES
+// trong tập ứng viên, qua track_total_hits từng chunk).
+async function searchTextWithinCandidates(esClient, index, keyword, candidateIds, dedupeEs) {
+    const chunks = [];
+    for (let i = 0; i < candidateIds.length; i += PRESET_KEYWORD_ES_CHUNK) {
+        chunks.push(candidateIds.slice(i, i + PRESET_KEYWORD_ES_CHUNK));
+    }
+    const runPass = async (strict) => {
+        const responses = await Promise.all(chunks.map((chunk) => esClient.search({
+            index,
+            _source: ['ad_archive_id'],
+            size: chunk.length,
+            track_total_hits: true,
+            query: withIdsFilter(buildTextSearchQuery(keyword, strict, dedupeEs), chunk),
+        })));
+        const allHits = [];
+        let total = 0;
+        for (const resp of responses) {
+            const hits = resp.hits?.hits || [];
+            allHits.push(...hits);
+            const t = resp.hits?.total;
+            total += typeof t === 'number' ? t : (t?.value ?? hits.length);
+        }
+        return { allHits, total };
+    };
+    let { allHits, total } = await runPass(true);
+    if (!allHits.length) ({ allHits, total } = await runPass(false));
+    allHits.sort((a, b) => (b._score ?? 0) - (a._score ?? 0));
+    const ids = [...new Set(allHits.map((hit) => hit?._source?.ad_archive_id || hit?._id).filter(Boolean).map(String))];
+    return { ids, total };
+}
+
 // Ẩn ad giải trí/phim khỏi kết quả (mặc định BẬT; tắt bằng
 // ?hide_entertainment=0, hoặc tự tắt khi user chọn ngành Giải trí &
 // Game). Chỉ loại theo creative_rank=2 (creative_kind=entertainment/credit —
@@ -1864,57 +1937,80 @@ function initSearchServer(dbInstance) {
             // hoặc cả 2 lượt đều 0 hit thì fallback sang regex Mongo trên
             // text/page_name thay vì trả 500/rỗng (ES có thể chưa index kịp
             // hoặc đang down — text search vẫn phải chạy).
-            if (text) {
-                const keyword = Array.isArray(text) ? text.map(x => String(x).trim()).filter(Boolean).join(" ") : String(text).trim();
-                if (keyword) {
-                    let esIds = null;
-                    // NOTE 2026-11-04 (BUG-01): esLimit phải khai báo NGOÀI
-                    // khối try — trước đây `const esLimit` nằm trong try nên
-                    // dòng `esIds.length >= esLimit` ở ngoài try ném
-                    // ReferenceError, mọi text search có hit ES đều HTTP 500.
-                    let esLimit = 5000;
-                    try {
-                        // Dedupe qua Mongo (mapping ES chưa có field): over-fetch
-                        // gấp đôi để trang ít bị thiếu dòng sau khi lọc đại diện.
-                        const esMultiplier = (dedupeOn && !esDedupeAvailable) ? 10 : 5;
-                        esLimit = textSearchLimit(page, limit, esMultiplier);
-                        const esParams = {
-                            index: ELASTIC_INDEX,
-                            _source: ['ad_archive_id'],
-                            size: esLimit,
-                            track_total_hits: true
-                        };
+            //
+            // PRESET + TỪ KHÓA (đường cờ): đường trên cắt top-N ID theo
+            // relevance TOÀN KHO rồi mới lọc preset ở Mongo — ad thuộc preset
+            // nhưng nằm ngoài top-N theo chữ bị rớt oan (đo 30/11: DB có 8 ad
+            // Sẵn sàng Scale chứa "gia dụng", web chỉ hiện 1). Combo này hoãn
+            // điều kiện chữ tới sau bước 3: lấy tập ứng viên preset trước rồi
+            // match chữ trong tập đó (xem khối PRESET-KEYWORD bên dưới).
+            // Mọi trường hợp khác giữ nguyên đường cũ qua applyLegacyTextSearch.
+            const keyword = text ? (Array.isArray(text) ? text.map(x => String(x).trim()).filter(Boolean).join(" ") : String(text).trim()) : '';
+            const usePresetFirstPath = Boolean(keyword) && presetKeywordFirstPath(q, schema.flags);
+            let presetKeywordPathUsed = false;
 
-                        let esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) });
-                        let hits = esResponse.hits?.hits || [];
-                        if (!hits.length) {
-                            esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, false, esDedupeAvailable) });
-                            hits = esResponse.hits?.hits || [];
-                        }
-                        // Total thật ES khớp (để báo total_capped): hits.total
-                        // là {value, relation} ở ES 8, số ở bản cũ.
-                        const esTotal = esResponse.hits?.total;
-                        esTotalHits = typeof esTotal === 'number' ? esTotal : (esTotal?.value ?? null);
+            const applyLegacyTextSearch = async () => {
+                if (!keyword) return;
+                let esIds = null;
+                // NOTE 2026-11-04 (BUG-01): esLimit phải khai báo NGOÀI
+                // khối try — trước đây 'const esLimit' nằm trong try nên
+                // dòng 'esIds.length >= esLimit' ở ngoài try ném
+                // ReferenceError, mọi text search có hit ES đều HTTP 500.
+                let esLimit = 5000;
+                try {
+                    // Dedupe qua Mongo (mapping ES chưa có field): over-fetch
+                    // gấp đôi để trang ít bị thiếu dòng sau khi lọc đại diện.
+                    const esMultiplier = (dedupeOn && !esDedupeAvailable) ? 10 : 5;
+                    esLimit = textSearchLimit(page, limit, esMultiplier);
+                    const esParams = {
+                        index: ELASTIC_INDEX,
+                        _source: ['ad_archive_id'],
+                        size: esLimit,
+                        track_total_hits: true
+                    };
 
-                        // _source thiếu ad_archive_id thì dùng _id của ES doc.
-                        esIds = [...new Set(hits.map(hit => hit?._source?.ad_archive_id || hit?._id).filter(Boolean).map(String))];
-                    } catch (esError) {
-                        console.warn('[Search API] ES lỗi, fallback Mongo cho text search:', esError.message);
-                        searchFallback = 'mongo-after-es-error';
+                    let esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) });
+                    let hits = esResponse.hits?.hits || [];
+                    if (!hits.length) {
+                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, false, esDedupeAvailable) });
+                        hits = esResponse.hits?.hits || [];
                     }
-                    if (esIds && esIds.length) {
-                        esRank = new Map(esIds.map((id, i) => [id, i]));
-                        esIdsFetched = esIds.length;
-                        esIdsCapped = esIds.length >= esLimit;
-                        query.ad_archive_id = { $in: esIds };
+                    // Total thật ES khớp (để báo total_capped): hits.total
+                    // là {value, relation} ở ES 8, số ở bản cũ.
+                    const esTotal = esResponse.hits?.total;
+                    esTotalHits = typeof esTotal === 'number' ? esTotal : (esTotal?.value ?? null);
+
+                    // _source thiếu ad_archive_id thì dùng _id của ES doc.
+                    esIds = [...new Set(hits.map(hit => hit?._source?.ad_archive_id || hit?._id).filter(Boolean).map(String))];
+                } catch (esError) {
+                    console.warn('[Search API] ES lỗi, fallback Mongo cho text search:', esError.message);
+                    searchFallback = 'mongo-after-es-error';
+                }
+                if (esIds && esIds.length) {
+                    esRank = new Map(esIds.map((id, i) => [id, i]));
+                    esIdsFetched = esIds.length;
+                    esIdsCapped = esIds.length >= esLimit;
+                    query.ad_archive_id = { $in: esIds };
+                } else {
+                    // ES 0 hit hoặc lỗi: regex Mongo (chậm, nhưng đúng).
+                    // Dùng cụm đã escape, khớp chuỗi con trên 3 field text.
+                    searchFallback = searchFallback || 'mongo';
+                    const re = new RegExp(escapeRegExp(keyword), 'i');
+                    const textOr = [{ normalized_text: re }, { text: re }, { page_name: re }];
+                    // Đường cũ chạy trước mọi filter nên query.$or luôn trống
+                    // ở đây; khi fallback từ đường preset (query đã có $or của
+                    // country/domain) thì gộp cả hai bằng $and để không ghi đè.
+                    if (query.$or) {
+                        query.$and = [...(query.$and || []), { $or: query.$or }, { $or: textOr }];
+                        delete query.$or;
                     } else {
-                        // ES 0 hit hoặc lỗi: regex Mongo (chậm, nhưng đúng).
-                        // Dùng cụm đã escape, khớp chuỗi con trên 3 field text.
-                        searchFallback = searchFallback || 'mongo';
-                        const re = new RegExp(escapeRegExp(keyword), 'i');
-                        query.$or = [{ normalized_text: re }, { text: re }, { page_name: re }];
+                        query.$or = textOr;
                     }
                 }
+            };
+
+            if (!usePresetFirstPath) {
+                await applyLegacyTextSearch();
             }
 
             // 2. CÁC BỘ LỌC CHUẨN MINEA
@@ -2037,6 +2133,67 @@ function initSearchServer(dbInstance) {
             if (scalingSortThumbOnly) andConds.push(REAL_THUMBNAIL_COND);
             if (andConds.length) query.$and = [...(query.$and || []), ...andConds];
 
+            // PRESET + TỪ KHÓA (đường cờ): match chữ trong tập ứng viên preset.
+            // Tập ứng viên = query hiện tại (preset + tươi + rep + rank + ảnh
+            // + mọi filter khác, CHƯA có điều kiện chữ) — đúng tập mà đếm/list
+            // sẽ dùng nên count và list nhất quán. Lấy ID ứng viên trước, rồi
+            // ES text search có lọc ids theo tập đó. Mọi lỗi ở đường này đều
+            // rơi về applyLegacyTextSearch (đường cũ) + log, không trả rỗng oan.
+            if (usePresetFirstPath) {
+                let candidateIds = null;
+                try {
+                    const candidateDocs = await adsCol.find(query)
+                        .project({ ad_archive_id: 1 })
+                        .limit(PRESET_KEYWORD_CANDIDATE_MAX + 1)
+                        .maxTimeMS(SEARCH_FIND_MAX_TIME_MS)
+                        .toArray();
+                    if (candidateDocs.length > PRESET_KEYWORD_CANDIDATE_MAX) {
+                        console.warn('[Search API] Tập ứng viên preset+từ khóa quá lớn, fallback đường cũ:', candidateDocs.length);
+                    } else {
+                        candidateIds = [...new Set(candidateDocs.map((d) => d.ad_archive_id).filter((v) => v != null).map(String))];
+                    }
+                } catch (candErr) {
+                    console.warn('[Search API] Lấy tập ứng viên preset+từ khóa lỗi, fallback đường cũ:', candErr.message);
+                }
+                if (candidateIds === null) {
+                    await applyLegacyTextSearch();
+                } else if (!candidateIds.length) {
+                    // Không ad preset nào khớp các filter còn lại: 0 là đúng
+                    // dữ liệu (đường cũ cũng ra 0), không cần gọi ES.
+                    query.ad_archive_id = { $in: [] };
+                    presetKeywordPathUsed = true;
+                } else {
+                    try {
+                        const matched = await searchTextWithinCandidates(esClient, ELASTIC_INDEX, keyword, candidateIds, esDedupeAvailable);
+                        if (matched.ids.length) {
+                            esRank = new Map(matched.ids.map((id, i) => [id, i]));
+                            esIdsFetched = matched.ids.length;
+                            esIdsCapped = false;
+                            esTotalHits = matched.total;
+                            query.ad_archive_id = { $in: matched.ids };
+                            if (dedupeOn && !esDedupeAvailable && schema.groupRep) dedupeFallback = 'mongo';
+                        } else {
+                            // ES 0 hit trong tập ứng viên: regex Mongo như
+                            // fallback cũ, nhưng bounded theo tập ứng viên.
+                            searchFallback = searchFallback || 'mongo';
+                            query.ad_archive_id = { $in: candidateIds };
+                            const re = new RegExp(escapeRegExp(keyword), 'i');
+                            const textOr = [{ normalized_text: re }, { text: re }, { page_name: re }];
+                            if (query.$or) {
+                                query.$and = [...(query.$and || []), { $or: query.$or }, { $or: textOr }];
+                                delete query.$or;
+                            } else {
+                                query.$or = textOr;
+                            }
+                        }
+                        presetKeywordPathUsed = true;
+                    } catch (esErr) {
+                        console.warn('[Search API] ES preset+từ khóa lỗi, fallback đường cũ:', esErr.message);
+                        await applyLegacyTextSearch();
+                    }
+                }
+            }
+
             // Đếm: countDocuments trên query chậm (regex/$or) có thể vượt
             // timeout của proxy FE. Giới hạn 30s; hết giờ thì vẫn trả data
             // với total=null để FE hiện kết quả thay vì lỗi 500 (FE phải
@@ -2144,6 +2301,7 @@ function initSearchServer(dbInstance) {
                     dedupe_priority: !schema.priority,
                 },
                 ...(searchFallback ? { search_fallback: searchFallback } : {}),
+                ...(presetKeywordPathUsed ? { preset_keyword_path: true } : {}),
                 ...(dedupeFallback ? { dedupe_fallback: dedupeFallback } : {}),
                 ...(dedupeOn && esRank && !esDedupeAvailable && esIdsCapped && results.length < limit ? { dedupe_partial: true } : {}),
                 ...(esTotalHits !== null && esTotalHits > esIdsFetched ? { total_capped: true } : {}),
@@ -2390,7 +2548,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
