@@ -6,6 +6,7 @@ const { MongoClient } = require('mongodb');
 // R2, R2-only, không lưu file local). Trạng thái R2 được log 1 dòng khi
 // khởi động ở main IIFE cuối file.
 const { downloadThumbnailForAd, getR2Status, hasThumbnail, videoUrlForAd, isVideoThumbnailUrl } = require('./thumbnail');
+const { SEA_COUNTRIES, buildSearchUrl, shouldStopBlock, splitRounds, validateSeaConfig } = require('./sea-config');
 process.removeAllListeners('warning');
 process.on('warning', (warning) => {
     if (warning.name === 'TimeoutNegativeWarning') return;
@@ -35,6 +36,21 @@ const KEYWORD_TIMEOUT = parseInt(process.env.KEYWORD_TIMEOUT || '180000', 10);
 const IDLE_TIMEOUT = parseInt(process.env.IDLE_TIMEOUT || '40000', 10);
 const KEYWORD_HARD_TIMEOUT = parseInt(process.env.KEYWORD_HARD_TIMEOUT || '300000', 10);
 const MAX_RETRIES_PER_KEYWORD = 2;
+// [SEA 03/12/2026] Crawl Dong Nam A theo nuoc: SEA_MODE='after' (mac dinh:
+// chay list VN nhu cu roi chay chu trinh SEA TH->ID->KH->LA), 'only' (chi
+// SEA), 'off' (tat SEA, hanh vi nhu truoc). Moi nuoc toi da
+// SEA_COUNTRY_MAX_HOURS gio, nghi SEA_REST_MINUTES phut + reset Chrome giua
+// cac nuoc (nguoi IP + giai phong RAM).
+const SEA_MODE_RAW = (process.env.SEA_MODE || 'after').toLowerCase();
+const SEA_MODE = ['after', 'only', 'off'].includes(SEA_MODE_RAW) ? SEA_MODE_RAW : 'after';
+const SEA_COUNTRY_MAX_HOURS = parseFloat(process.env.SEA_COUNTRY_MAX_HOURS || '4');
+const SEA_REST_MINUTES = parseFloat(process.env.SEA_REST_MINUTES || '60');
+// [SEA 03/12/2026 vòng 2] Chạy theo vòng: vòng 1 = SEA_ROUND_SIZE từ đầu
+// của mỗi nước, hết vòng 1 tất cả các nước mới sang vòng 2 (từ còn lại).
+// Block SEA dùng trần ads/keyword riêng SEA_MAX_ADS_PER_KEYWORD (list VN
+// giữ MAX_ADS_PER_KEYWORD=700 như cũ).
+const SEA_ROUND_SIZE = parseInt(process.env.SEA_ROUND_SIZE || '30', 10);
+const SEA_MAX_ADS_PER_KEYWORD = parseInt(process.env.SEA_MAX_ADS_PER_KEYWORD || '1000', 10);
 // [RAM-FIX] Restart browser dinh ky de giai phong RAM Chromium tich luy
 // qua nhieu keyword (1 browser chay het 374 keyword -> RAM phinh toi
 // 99% roi OOM kill). Mac dinh 30 (khong phai 50): crawler-2 chi co 3.8GB
@@ -112,11 +128,11 @@ function buildDetailSignature(ad) {
     });
 }
 
-function buildDetailEntry(ad, keyword = null, transparencyData = null) {
+function buildDetailEntry(ad, keyword = null, transparencyData = null, countryCode = 'ALL') {
     return {
         t: Date.now(),
         keyword,
-        country: 'ALL',
+        country: countryCode,
         page_name: ad.page_name || null,
         page_id: ad.page_id || null,
         text: ad.text || null,
@@ -148,13 +164,13 @@ async function initializeInfrastructure() {
 
 // Thumbnail ad (download + upload R2) nằm trong ./thumbnail.js — tách riêng
 // để test được mà không cần browser thật.
-async function saveAdAndDetailDirectly(ad, page, keyword = null, transparencyData = null) {
+async function saveAdAndDetailDirectly(ad, page, keyword = null, transparencyData = null, countryCode = 'ALL') {
     const col = db.collection('ads');
     const now = Date.now();
     const domain = extractDomain(ad.link);
 
     const existing = await col.findOne({ ad_archive_id: ad.ad_archive_id });
-    let detailEntry = buildDetailEntry({ ...ad, domain }, keyword, transparencyData);
+    let detailEntry = buildDetailEntry({ ...ad, domain }, keyword, transparencyData, countryCode);
 
     if (!existing) {
         // [R2-THUMBNAIL] thumb = { local, r2 } — URL R2 (null nếu R2 tắt/lỗi).
@@ -189,6 +205,7 @@ async function saveAdAndDetailDirectly(ad, page, keyword = null, transparencyDat
             growth_history: [{ t: now, c: 1 }],
             detail_history: [detailEntry],
             keyword_mentions: keyword ? [keyword] : [],
+            country_mentions: countryCode && countryCode !== 'ALL' ? [countryCode] : [],
             keyword_history: keyword ? [{ t: now, keyword }] : [],
             domain_history: domain ? [{ t: now, domain }] : [],
             cta_history: ad.cta ? [{ t: now, cta: ad.cta }] : [],
@@ -235,6 +252,10 @@ async function saveAdAndDetailDirectly(ad, page, keyword = null, transparencyDat
             }
         }
 
+        const addToSet = {};
+        if (keyword) addToSet.keyword_mentions = keyword;
+        if (countryCode && countryCode !== 'ALL') addToSet.country_mentions = countryCode;
+
         await col.updateOne(
             { ad_archive_id: ad.ad_archive_id },
             {
@@ -246,7 +267,7 @@ async function saveAdAndDetailDirectly(ad, page, keyword = null, transparencyDat
                     ...thumbUpdate,
                     ...(transparencyData ? { last_detail_seen_at: now } : {})
                 },
-                $addToSet: keyword ? { keyword_mentions: keyword } : {}
+                $addToSet: addToSet
             }
         );
     }
@@ -378,7 +399,7 @@ async function dismissOverlays(page) {
     } catch { }
 }
 
-async function scanKeyword(context, keyword, index, total) {
+async function scanKeyword(context, keyword, index, total, countryCode = 'ALL', maxAds = MAX_ADS_PER_KEYWORD) {
     const page = await context.newPage();
     await applyStealth(page);
 
@@ -416,7 +437,7 @@ async function scanKeyword(context, keyword, index, total) {
                         seen.add(key);
                         pendingSaves++;
                         try {
-                            await saveAdAndDetailDirectly(ad, page, keyword, null);
+                            await saveAdAndDetailDirectly(ad, page, keyword, null, countryCode);
                             keywordAdsCount++;
                             lastSavedAt = Date.now();
                             console.log(`[Keyword ${index}/${total}] "${keyword}" (#${keywordAdsCount}) -- Saved Ad ID: ${ad.ad_archive_id}`);
@@ -430,10 +451,10 @@ async function scanKeyword(context, keyword, index, total) {
     });
 
     const today = getTodayString();
-    const url = `https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=ALL&is_targeted_country=false&media_type=all&q=${encodeURIComponent(keyword)}&search_type=keyword_unordered&sort_data[mode]=relevancy_monthly_grouped&sort_data[direction]=desc&start_date[min]=${today}&start_date[max]=`;
+    const url = buildSearchUrl(keyword, countryCode, today);
 
     try {
-        console.log(`\n🔍 [Tiến trình ${index}/${total}] Đang quét từ khóa: "${keyword}" (Từ ngày: ${today})`);
+        console.log(`\n🔍 [Tiến trình ${index}/${total}] [${countryCode}] Đang quét từ khóa: "${keyword}" (Từ ngày: ${today})`);
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
         await page.waitForTimeout(randomDelay(4000, 7000));
 
@@ -449,8 +470,8 @@ async function scanKeyword(context, keyword, index, total) {
                 console.log(`⚠️ Phát hiện Rate Limit khi đang quét từ khóa "${keyword}".`);
                 break;
             }
-            if (keywordAdsCount >= MAX_ADS_PER_KEYWORD) {
-                console.log(`🎯 [${keyword}] Đã đạt giới hạn ${keywordAdsCount}/${MAX_ADS_PER_KEYWORD} ads.`);
+            if (keywordAdsCount >= maxAds) {
+                console.log(`🎯 [${keyword}] Đã đạt giới hạn ${keywordAdsCount}/${maxAds} ads.`);
                 break;
             }
             if (scrollCount >= MAX_SCROLLS_PER_KEYWORD) {
@@ -523,7 +544,7 @@ async function scanKeyword(context, keyword, index, total) {
 // dedupe theo ad ID nen khong mat/khong trung du lieu); lastSavedAt
 // la bien global nen no co the cham vao IDLE cua keyword ke tiep,
 // nhung scanKeyword moi reset lastSavedAt ngay dau nen anh huong nho.
-async function scanKeywordWithWatchdog(context, keyword, index, total) {
+async function scanKeywordWithWatchdog(context, keyword, index, total, countryCode = 'ALL', maxAds = MAX_ADS_PER_KEYWORD) {
     let timer;
     const timeoutPromise = new Promise((resolve) => {
         timer = setTimeout(() => {
@@ -532,10 +553,51 @@ async function scanKeywordWithWatchdog(context, keyword, index, total) {
         }, KEYWORD_HARD_TIMEOUT);
     });
     try {
-        return await Promise.race([scanKeyword(context, keyword, index, total), timeoutPromise]);
+        return await Promise.race([scanKeyword(context, keyword, index, total, countryCode, maxAds), timeoutPromise]);
     } finally {
         clearTimeout(timer);
     }
+}
+
+// [SEA 03/12/2026] Vong lap quet 1 danh sach tu khoa (tach tu main loop cu,
+// GIU NGUYEN logic retry 429: nghi 3 phut + restart context + retry <=2,
+// va restart browser moi BROWSER_RESTART_EVERY_KEYWORDS keyword).
+// blockMaxMs (chi cho block SEA): het gio thi dung block, tra context hien tai.
+async function runKeywordList(context, keywords, countryCode, blockStartedAt, blockMaxMs, maxAds = MAX_ADS_PER_KEYWORD) {
+    let keywordRetries = 0;
+
+    for (let i = 0; i < keywords.length; i++) {
+        if (blockMaxMs && shouldStopBlock(blockStartedAt, Date.now(), blockMaxMs)) {
+            console.log(`⏰ [SEA ${countryCode}] Đã đủ ${Math.round(blockMaxMs / 3600000)}h cho block này — dừng tại keyword ${i + 1}/${keywords.length}.`);
+            break;
+        }
+        const keyword = keywords[i];
+        const success = await scanKeywordWithWatchdog(context, keyword, i + 1, keywords.length, countryCode, maxAds);
+
+        if (!success) {
+            keywordRetries++;
+            if (keywordRetries <= MAX_RETRIES_PER_KEYWORD) {
+                console.log(`⏳ [${keyword}] Gặp lỗi / Rate Limit (thử lại lần ${keywordRetries}/${MAX_RETRIES_PER_KEYWORD}). Tạm dừng hệ thống 3 phút rồi thử lại...`);
+                await new Promise(resolve => setTimeout(resolve, 3 * 60 * 1000));
+                context = await restartBrowserContext(context, isDocker, `[${keyword}] Rate limit`);
+                i--;
+            } else {
+                console.warn(`⚠️ [${keyword}] Đã thử lại ${MAX_RETRIES_PER_KEYWORD} lần thất bại. Bỏ qua từ khóa này để tiếp tục!`);
+                keywordRetries = 0;
+                await new Promise(resolve => setTimeout(resolve, 15000));
+            }
+        } else {
+            keywordRetries = 0;
+            const doneCount = i + 1;
+            if (BROWSER_RESTART_EVERY_KEYWORDS > 0
+                && doneCount % BROWSER_RESTART_EVERY_KEYWORDS === 0
+                && doneCount < keywords.length) {
+                context = await restartBrowserContext(context, isDocker,
+                    `Da xong ${doneCount}/${keywords.length} keyword`);
+            }
+        }
+    }
+    return context;
 }
 
 const isDocker = process.env.RUNNING_IN_DOCKER === 'true';
@@ -546,6 +608,13 @@ const isDocker = process.env.RUNNING_IN_DOCKER === 'true';
     const r2 = getR2Status();
     if (r2.enabled) console.log(`[R2] BẬT — bucket ${r2.bucket}, public ${r2.publicBaseUrl} — thumbnail ad mới sẽ upload lên R2.`);
     else console.log(`[R2] TẮT (${r2.reason}) — ad mới sẽ KHÔNG có thumbnail. Kiểm tra key/secret R2 hoặc cài @aws-sdk/client-s3.`);
+    const seaErrors = validateSeaConfig();
+    if (seaErrors.length) {
+        console.error('❌ [SEA] Cấu hình SEA không hợp lệ, dừng crawl:');
+        seaErrors.forEach((e) => console.error('   - ' + e));
+        process.exit(1);
+    }
+    console.log(`[SEA] SEA_MODE=${SEA_MODE}, mỗi nước tối đa ${SEA_COUNTRY_MAX_HOURS}h/block, nghỉ giữa các block ${SEA_REST_MINUTES} phút, vòng ${SEA_ROUND_SIZE} từ/nước, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ, thứ tự: ${SEA_COUNTRIES.map((c) => c.code).join(' -> ')}.`);
     let context = await createBrowserContext(isDocker);
 
     const keywords = [
@@ -645,32 +714,39 @@ const isDocker = process.env.RUNNING_IN_DOCKER === 'true';
     'dã ngoại', 'nướng bbq', 'bếp nướng',
     ];
 
-    let keywordRetries = 0;
+    if (SEA_MODE !== 'only') {
+        context = await runKeywordList(context, keywords, 'ALL', null, null);
+    }
 
-    for (let i = 0; i < keywords.length; i++) {
-        const keyword = keywords[i];
-        const success = await scanKeywordWithWatchdog(context, keyword, i + 1, keywords.length);
-
-        if (!success) {
-            keywordRetries++;
-            if (keywordRetries <= MAX_RETRIES_PER_KEYWORD) {
-                console.log(`⏳ [${keyword}] Gặp lỗi / Rate Limit (thử lại lần ${keywordRetries}/${MAX_RETRIES_PER_KEYWORD}). Tạm dừng hệ thống 3 phút rồi thử lại...`);
-                await new Promise(resolve => setTimeout(resolve, 3 * 60 * 1000));
-                context = await restartBrowserContext(context, isDocker, `[${keyword}] Rate limit`);
-                i--; 
-            } else {
-                console.warn(`⚠️ [${keyword}] Đã thử lại ${MAX_RETRIES_PER_KEYWORD} lần thất bại. Bỏ qua từ khóa này để tiếp tục!`);
-                keywordRetries = 0;
-                await new Promise(resolve => setTimeout(resolve, 15000));
+    if (SEA_MODE !== 'off') {
+        // [SEA vòng 2] Chia từ khóa mỗi nước thành các vòng SEA_ROUND_SIZE
+        // từ: vòng 1 chạy hết các nước theo thứ tự rồi mới sang vòng 2.
+        // Nghỉ + reset Chrome giữa các block, trừ block cuối cùng của
+        // vòng cuối.
+        const roundsPerCountry = SEA_COUNTRIES.map((c) => splitRounds(c.keywords, SEA_ROUND_SIZE));
+        const totalRounds = Math.max(0, ...roundsPerCountry.map((r) => r.length));
+        const blocks = [];
+        for (let r = 0; r < totalRounds; r++) {
+            for (let b = 0; b < SEA_COUNTRIES.length; b++) {
+                const slice = roundsPerCountry[b][r];
+                if (slice && slice.length) blocks.push({ round: r + 1, block: SEA_COUNTRIES[b], slice });
             }
-        } else {
-            keywordRetries = 0;
-            const doneCount = i + 1;
-            if (BROWSER_RESTART_EVERY_KEYWORDS > 0
-                && doneCount % BROWSER_RESTART_EVERY_KEYWORDS === 0
-                && doneCount < keywords.length) {
-                context = await restartBrowserContext(context, isDocker,
-                    `Da xong ${doneCount}/${keywords.length} keyword`);
+        }
+        for (let bi = 0; bi < blocks.length; bi++) {
+            const { round, block, slice } = blocks[bi];
+            console.log(`\n🌏 [SEA] Vòng ${round}/${totalRounds} — block ${block.code} (${block.label}) — ${slice.length} từ khóa, tối đa ${SEA_COUNTRY_MAX_HOURS}h, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ. (${new Date().toISOString()})`);
+            context = await runKeywordList(context, slice, block.code, Date.now(), SEA_COUNTRY_MAX_HOURS * 3600 * 1000, SEA_MAX_ADS_PER_KEYWORD);
+            console.log(`🌏 [SEA] Xong vòng ${round}/${totalRounds} block ${block.code} (${block.label}). (${new Date().toISOString()})`);
+            if (bi < blocks.length - 1) {
+                console.log(`😴 [SEA] Nghỉ ${SEA_REST_MINUTES} phút + reset Chrome trước block tiếp theo (nguội IP, giải phóng RAM)...`);
+                try { await context.close(); } catch { }
+                const restEnd = Date.now() + SEA_REST_MINUTES * 60 * 1000;
+                while (Date.now() < restEnd) {
+                    const remainMin = Math.ceil((restEnd - Date.now()) / 60000);
+                    console.log(`😴 [SEA] Còn ~${remainMin} phút nghỉ...`);
+                    await new Promise((resolve) => setTimeout(resolve, Math.min(10 * 60 * 1000, restEnd - Date.now())));
+                }
+                context = await createBrowserContext(isDocker);
             }
         }
     }
