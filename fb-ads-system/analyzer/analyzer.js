@@ -171,11 +171,11 @@ function inferCountryFromVietnamese(ad, domain) {
   if ((strongMarks >= 1 && hits >= 1) || hits >= 2) return 'vn';
   return null;
 }
-// Các nước có bộ lọc riêng trên FE (27/11/2026): VN + Thái Lan +
-// Campuchia + Lào. OTHER = phần còn lại (gồm EU/Mỹ và ad chưa có nhãn
-// nước). Đổi danh sách này thì đổi cả SPECIFIC_COUNTRY_CODES trong
-// searchApi.js.
-const SPECIFIC_COUNTRY_CODES = ['vn', 'th', 'kh', 'la'];
+// Các nước có bộ lọc riêng trên FE (27/11/2026, thêm Indo 03/12/2026):
+// VN + Thái Lan + Campuchia + Lào + Indonesia. OTHER = phần còn lại
+// (gồm EU/Mỹ và ad chưa có nhãn nước). Đổi danh sách này thì đổi cả
+// SPECIFIC_COUNTRY_CODES trong searchApi.js.
+const SPECIFIC_COUNTRY_CODES = ['vn', 'th', 'kh', 'la', 'id'];
 function isOtherCountry(countriesLower) {
   return !SPECIFIC_COUNTRY_CODES.some((c) => countriesLower.includes(c));
 }
@@ -254,6 +254,60 @@ function inferCountryFromSeaScript(ad, domain) {
   for (const { code, re } of SEA_PHONE_RES) {
     if (re.test(rawText)) return code;
   }
+  return null;
+}
+// Suy luận Indonesia (03/12/2026): tiếng Indo dùng chữ Latin nên không
+// đếm script được như TH/KH/LA — dùng tín hiệu từ vựng/giá/SĐT/domain.
+// Marker MẠNH đặc trưng Indo (phân biệt với tiếng Mã Lai — từ Mã Lai như
+// "penghantaran"/"percuma" cố ý không có trong danh sách), marker CHUNG
+// là từ tiếng Indo phổ thông. Chỉ chạy khi countries_lower RỖNG, kết quả
+// đánh dấu country_inferred=true như các suy luận khác. Hàm
+// isIndonesianText dùng chung cho detectAdLanguage (hệ số spend).
+const INDO_STRONG_MARKERS = [
+  'gratis ongkir', 'ongkir', 'bayar di tempat', 'seluruh indonesia',
+  'pengiriman', 'beli sekarang', 'jakarta', 'surabaya', 'bandung',
+  'medan', 'semarang', 'yogyakarta', 'makassar', 'palembang',
+  'kalimantan', 'sumatera', 'sulawesi', 'papua', 'jawa barat',
+  'jawa timur', 'jawa tengah', 'garansi', 'amanah',
+];
+const INDO_GENERAL_MARKERS = [
+  'untuk', 'dengan', 'yang', 'dari', 'ini', 'itu', 'anda', 'kami',
+  'kita', 'bisa', 'juga', 'akan', 'tidak', 'sudah', 'lebih', 'produk',
+  'kualitas', 'terbaik', 'murah', 'beli', 'jual', 'toko', 'kirim',
+  'pesan', 'sekarang', 'hari ini', 'stok', 'resmi', 'asli',
+  'terpercaya', 'diskon', 'promo',
+];
+const IDR_PRICE_RES = [/Rp\s?[\d][\d.,]*/i, /\d[\d.,]*\s*IDR(?!\p{L})/iu];
+const INDO_PHONE_RE = /\+62[\s.\-]?\d/;
+function countIndoMarkers(stripped) {
+  const countIn = (markers) => {
+    let n = 0;
+    for (const m of markers) {
+      if (m.includes(' ')) {
+        if (stripped.includes(m)) n++;
+      } else {
+        const esc = m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(^|[^\\p{L}\\p{N}])${esc}($|[^\\p{L}\\p{N}])`, 'u').test(stripped)) n++;
+      }
+    }
+    return n;
+  };
+  return { strong: countIn(INDO_STRONG_MARKERS), general: countIn(INDO_GENERAL_MARKERS) };
+}
+function isIndonesianText(stripped) {
+  const { strong, general } = countIndoMarkers(stripped);
+  return strong >= 2 || (strong >= 1 && general >= 2) || general >= 5;
+}
+function inferCountryFromIndonesian(ad, domain) {
+  const rawText = normalize(
+    (ad.text || '') + ' ' + (ad.headline || '') + ' ' + (ad.description || '') + ' ' + (ad.page_name || '')
+  ) || '';
+  const dom = String(domain || ad.domain || extractDomain(ad.link) || '').toLowerCase();
+  if (dom.endsWith('.id')) return 'id';
+  if (IDR_PRICE_RES.some((re) => re.test(rawText))) return 'id';
+  if (INDO_PHONE_RE.test(rawText)) return 'id';
+  const stripped = stripDiacritics(rawText).toLowerCase();
+  if (isIndonesianText(stripped)) return 'id';
   return null;
 }
 function extractDomain(url) {
@@ -794,7 +848,7 @@ const SPEND_MODEL_CAPS = {
 // tiếng Việt đại chúng. Thứ tự: CJK -> tiếng Trung; Thai -> tiếng Thái;
 // dấu tiếng Việt hoặc từ Việt -> tiếng Việt; chữ Latin -> tiếng Anh;
 // còn lại (toàn emoji, chữ lạ, rỗng) -> 'other'.
-const LANGUAGE_SPEND_MULT = { vn: 1.0, en: 1.15, zh: 1.1, th: 1.05, km: 1.0, lo: 1.0, other: 1.0 };
+const LANGUAGE_SPEND_MULT = { vn: 1.0, en: 1.15, zh: 1.1, th: 1.05, km: 1.0, lo: 1.0, id: 1.0, other: 1.0 };
 const VN_DIACRITICS_RE = /[àáạảãâầấậẩẫăằắặẳẵđèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựỳýỵỷỹ]/i;
 const VN_PHRASES = ['mua ngay', 'đặt hàng', 'khuyến mãi', 'giảm giá', 'freeship', 'giao hàng', 'miễn phí vận chuyển', 'chính hãng', 'bảo hành', 'thời trang', 'làm đẹp', 'sức khỏe', 'cà phê', 'trà sữa', 'quần áo', 'nội thất', 'gia dụng', 'sản phẩm', 'cửa hàng', 'giá chỉ', 'chỉ còn', 'mua 1 tặng'];
 function detectAdLanguage(ad) {
@@ -807,6 +861,7 @@ function detectAdLanguage(ad) {
   if (VN_DIACRITICS_RE.test(text)) return 'vn';
   const lower = text.toLowerCase();
   if (VN_PHRASES.some((p) => lower.includes(p))) return 'vn';
+  if (isIndonesianText(stripDiacritics(lower))) return 'id';
   if (/[a-z]/.test(lower)) return 'en';
   return 'other';
 }
@@ -1254,10 +1309,11 @@ function analyzeAllAdsGlobally(ads, globalMaps) {
     ].filter(Boolean))];
     // Fallback suy luận (chỉ khi rỗng — không ghi đè nhãn Meta). Ghi dấu
     // country_inferred để phân biệt với nhãn thật (xem
-    // inferCountryFromVietnamese + inferCountryFromSeaScript).
+    // inferCountryFromVietnamese + inferCountryFromSeaScript +
+    // inferCountryFromIndonesian).
     let countryInferred = false;
     if (countriesLower.length === 0) {
-      const inferredCountry = inferCountryFromVietnamese(ad, domain) || inferCountryFromSeaScript(ad, domain);
+      const inferredCountry = inferCountryFromVietnamese(ad, domain) || inferCountryFromSeaScript(ad, domain) || inferCountryFromIndonesian(ad, domain);
       if (inferredCountry) {
         countriesLower.push(inferredCountry);
         countryInferred = true;
@@ -1763,4 +1819,4 @@ main().then(() => process.exit(0)).catch((err) => {
 
 
 // Export để test (không đổi hành vi chạy standalone: main() đã chạy ở trên).
-module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
+module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };

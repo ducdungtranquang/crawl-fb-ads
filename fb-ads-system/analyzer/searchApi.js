@@ -99,7 +99,7 @@ const COUNTRY_NAME_MAP = {
     'lao': 'la', laos: 'la', 'la': 'la',
     'philippines': 'ph', 'phi lip pin': 'ph', 'ph': 'ph',
     'malaysia': 'my', 'ma lai xi a': 'my',
-    'indonesia': 'id', 'in do ne xi a': 'id', 'id': 'id',
+    'indonesia': 'id', 'indo': 'id', 'in do ne xi a': 'id', 'id': 'id',
     'singapore': 'sg', 'xin ga po': 'sg', 'sg': 'sg',
     'han quoc': 'kr', 'korea': 'kr', 'south korea': 'kr', 'kr': 'kr',
     'anh': 'gb', 'united kingdom': 'gb', 'uk': 'gb', 'gb': 'gb',
@@ -122,9 +122,10 @@ const COUNTRY_NAME_MAP = {
 };
 const COUNTRY_CODE_TO_NAME = { vn: 'vietnam', us: 'united states', jp: 'japan', th: 'thailand', kh: 'cambodia', la: 'laos', ph: 'philippines', my: 'malaysia', id: 'indonesia', sg: 'singapore', kr: 'korea', gb: 'united kingdom', de: 'germany', fr: 'france', ca: 'canada', au: 'australia', br: 'brazil', mx: 'mexico', ae: 'uae', tw: 'taiwan', hk: 'hong kong', cn: 'china', in: 'india', es: 'spain', it: 'italy', nl: 'netherlands', ru: 'russia', tr: 'turkey' };
 
-// Các nước có bộ lọc riêng (27/11/2026) — OTHER = phần còn lại (gồm
-// EU/Mỹ). Đồng bộ SPECIFIC_COUNTRY_CODES trong analyzer.js.
-const SPECIFIC_COUNTRY_CODES = ['vn', 'th', 'kh', 'la'];
+// Các nước có bộ lọc riêng (27/11/2026, thêm Indo 03/12/2026) — OTHER =
+// phần còn lại (gồm EU/Mỹ). Đồng bộ SPECIFIC_COUNTRY_CODES trong
+// analyzer.js.
+const SPECIFIC_COUNTRY_CODES = ['vn', 'th', 'kh', 'la', 'id'];
 
 // Các dạng tên/bí danh có thể đã lưu trong countries_lower của doc cũ
 // (analyzer cũ ghi nguyên giá trị thô, vd 'usa', 'united states') — đảo
@@ -575,8 +576,9 @@ function buildIndustryCondition(industryParam, schema) {
 function buildCountryCondition(countryParam, schema) {
     const codes = normalizeCountryCodes(countryParam);
     if (!codes.length) return null;
-    // 'other' = ngoài VN/Thái/Campuchia/Lào (chốt 27/11/2026): fallback
-    // {countries_lower: {$nin: [vn, th, kh, la + bí danh]}} khớp
+    // 'other' = ngoài VN/Thái/Campuchia/Lào/Indo (chốt 27/11/2026, thêm
+    // Indo 03/12/2026): fallback {countries_lower: {$nin: [vn, th, kh,
+    // la, id + bí danh]}} khớp
     // cả doc có nhãn nước khác VN lẫn doc chưa có nhãn nước (field rỗng
     // hoặc thiếu — $ne khớp cả trường vắng mặt). Giả định: countries_lower
     // đã chuẩn hóa ISO (migrate PR #7 + analyzer ghi ISO).
