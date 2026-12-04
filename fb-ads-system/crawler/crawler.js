@@ -354,9 +354,30 @@ async function restartBrowserContext(oldContext, isDocker, reason) {
     return ctx;
 }
 
+// [PROXY 04/12/2026] Chay qua proxy (dan cu) khi dat env PROXY_SERVER,
+// dinh dang: http://user:pass@host:port hoac socks5://user:pass@host:port.
+// Khong dat env -> chay truc tiep nhu cu. Gateway xoay IP (1 endpoint,
+// chon nuoc/session qua username) dung nguyen dang nay.
+function parseProxyEnv() {
+    const raw = (process.env.PROXY_SERVER || '').trim();
+    if (!raw) return undefined;
+    try {
+        const u = new URL(raw);
+        const proxy = { server: u.protocol + '//' + u.host };
+        if (u.username) proxy.username = decodeURIComponent(u.username);
+        if (u.password) proxy.password = decodeURIComponent(u.password);
+        return proxy;
+    } catch {
+        console.error('[PROXY] PROXY_SERVER khong hop le, bo qua proxy: ' + raw.replace(/:[^:@/]*@/, ':***@'));
+        return undefined;
+    }
+}
+
 async function createBrowserContext(isDocker) {
+    const proxy = parseProxyEnv();
     return await chromium.launchPersistentContext(USER_DATA_DIR, {
         headless: false,
+        ...(proxy ? { proxy } : {}),
         channel: 'chrome',
         executablePath: fs.existsSync('/usr/bin/google-chrome') ? '/usr/bin/google-chrome' : undefined,
         userAgent: getRandomUserAgent(),
@@ -613,6 +634,8 @@ const isDocker = process.env.RUNNING_IN_DOCKER === 'true';
         process.exit(1);
     }
     console.log(`[SEA] Chỉ chạy Đông Nam Á — mỗi nước tối đa ${SEA_COUNTRY_MAX_HOURS}h/block, nghỉ giữa các block ${SEA_REST_MINUTES} phút, vòng ${SEA_ROUND_SIZE} từ/nước, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ, thứ tự: ${SEA_COUNTRIES.map((c) => c.code).join(' -> ')}.`);
+    const proxyInfo = parseProxyEnv();
+    console.log(proxyInfo ? `[PROXY] BẬT — Chrome đi qua ${proxyInfo.server} (user: ${proxyInfo.username ? 'có' : 'không'}).` : '[PROXY] TẮT — chạy trực tiếp bằng IP máy (đặt PROXY_SERVER để bật).');
     let context = await createBrowserContext(isDocker);
 
     // [SEA vòng 2] Chia từ khóa mỗi nước thành các vòng SEA_ROUND_SIZE
