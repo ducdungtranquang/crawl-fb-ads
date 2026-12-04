@@ -390,7 +390,7 @@ const INDUSTRY_CATEGORIES = [
   { value: 'automotive', keywords: ['ô tô', 'xe hơi', 'xe máy', 'xe điện', 'phụ kiện ô tô', 'độ xe', 'lốp xe', 'bảo dưỡng xe', 'mua bán xe', 'xe tải'] },
   { value: 'pets', keywords: ['thú cưng', 'thức ăn cho chó', 'thức ăn cho mèo', 'cát mèo', 'phụ kiện thú cưng', 'spa thú cưng', 'chó', 'mèo'] },
   { value: 'travel', keywords: ['du lịch', 'tour', 'vé máy bay', 'khách sạn', 'resort', 'nghỉ dưỡng', 'combo du lịch', 'visa', 'hộ chiếu', 'vé tham quan'] },
-  { value: 'entertainment', keywords: ['game', 'trò chơi', 'phim', 'ca nhạc', 'concert', 'vé xem phim', 'truyện', 'livestream', 'giải trí', 'pubg', 'liên quân', 'nạp game', 'truyện tranh', 'tiểu thuyết', 'webtoon', 'manhwa', 'manga', 'anime', 'hoạt hình', 'truyền hình', 'gameshow', 'chương trình truyền hình', 'show truyền hình', 'phim hoạt hình', 'phim bộ', 'phim lẻ', 'esports', 'streamer', 'ngôn tình', 'xem phim', 'đọc truyện', 'thể thao điện tử', 'game thủ'] },
+  { value: 'entertainment', keywords: ['game', 'trò chơi', 'phim', 'ca nhạc', 'concert', 'vé xem phim', 'truyện', 'livestream', 'giải trí', 'pubg', 'liên quân', 'nạp game', 'truyện tranh', 'tiểu thuyết', 'webtoon', 'manhwa', 'manga', 'anime', 'hoạt hình', 'truyền hình', 'gameshow', 'chương trình truyền hình', 'show truyền hình', 'phim hoạt hình', 'phim bộ', 'phim lẻ', 'esports', 'streamer', 'ngôn tình', 'xem phim', 'đọc truyện', 'thể thao điện tử', 'game thủ', 'chương trình thực tế', 'truyền hình thực tế', 'reality show', 'chương trình sinh tồn', 'survival show'] },
   { value: 'gambling', keywords: ['casino', 'cá cược', 'cá độ', 'nhà cái', 'tài xỉu', 'xóc đĩa', 'bắn cá', 'nổ hũ', 'lô đề', 'đánh bài', 'đánh bạc', 'cờ bạc', 'sòng bạc', 'sòng bài', 'xổ số', 'game bài', 'bài online', 'quay hũ', 'đổi thưởng', 'baccarat', 'roulette', 'blackjack', 'jackpot', 'betting', 'slots', 'đánh lô', 'số đề', 'chơi bài', 'cá độ bóng đá', 'kèo bóng', 'đá gà', 'poker'] },
   { value: 'other', keywords: [] },
 ];
@@ -493,18 +493,27 @@ function classifyIndustry(ad) {
   const hasHealthContext = HEALTH_CONTEXT_WORDS.some((w) => containsWholeWord(cleanText, w));
   let best = null;
   let bestScore = 0;
+  let bestSpec = 0;
   for (const cat of INDUSTRY_CATEGORIES) {
     let score = 0;
+    let spec = 0;
     for (const k of cat.keywords) {
-      if (industryKeywordMatch(cleanText, k)) score += k.includes(' ') ? 2 : 1;
+      if (industryKeywordMatch(cleanText, k)) { score += k.includes(' ') ? 2 : 1; spec += k.length; }
     }
-    if (cat.value === 'beauty_health' && hasLivestock) score = 0;
+    if (cat.value === 'beauty_health' && hasLivestock) { score = 0; spec = 0; }
     if (cat.value === 'finance' && score > 0) {
       const otherFinanceHit = cat.keywords.some((k) => k !== 'đầu tư' && industryKeywordMatch(cleanText, k));
-      if (!otherFinanceHit && industryKeywordMatch(cleanText, 'đầu tư') && hasHealthContext) score = 0;
+      if (!otherFinanceHit && industryKeywordMatch(cleanText, 'đầu tư') && hasHealthContext) { score = 0; spec = 0; }
     }
-    // Dấu > (không phải >=): hòa thì ngành đứng trước trong mảng thắng.
-    if (score > bestScore) { bestScore = score; best = cat.value; }
+    // Điểm cao hơn thì thắng. Hòa điểm (04/12, BUG-3): ngành có tổng độ
+    // dài từ khóa khớp lớn hơn (cụm cụ thể hơn, vd 'đồ gia dụng' > 'túi')
+    // thắng thay vì ngành đứng trước trong mảng — trước đây hòa là
+    // fashion (đứng trước home_living) thắng nên ad gia dụng hay bị
+    // gắn Thời trang. Chỉ đổi kết quả khi hòa điểm thật; vẫn hòa cả
+    // spec thì ngành đứng trước thắng như cũ.
+    if (score > bestScore || (score === bestScore && score > 0 && spec > bestSpec)) {
+      bestScore = score; bestSpec = spec; best = cat.value;
+    }
   }
   return bestScore > 0 ? best : 'other';
 }
@@ -540,7 +549,13 @@ const CREATIVE_KINDS = {
 };
 const SHOP_CTAS = ['shop now', 'mua ngay', 'đặt hàng', 'mua hàng', 'order now', 'buy now', 'add to cart', 'thêm vào giỏ', 'đặt mua', 'mua sắm'];
 const PRODUCT_TOKENS = ['cod', 'freeship', 'miễn phí vận chuyển', 'giảm giá', '% off', 'flash sale', 'chỉ còn', 'giá chỉ', 'mua 1 tặng 1', 'khuyến mãi', 'đặt hàng', 'sale'];
-const ENTERTAINMENT_TOKENS = ['game', 'trò chơi', 'chơi game', 'phim', 'ca nhạc', 'concert', 'truyện', 'livestream', 'giải trí', 'anime', 'hoạt hình', 'webtoon', 'manhwa', 'manhua', 'manga', 'comic', 'tiểu thuyết', 'âm nhạc', 'xem phim', 'đọc truyện', 'truyền hình', 'gameshow', 'esports', 'streamer', 'phim hoạt hình', 'show truyền hình'];
+const ENTERTAINMENT_TOKENS = ['game', 'trò chơi', 'chơi game', 'phim', 'ca nhạc', 'concert', 'truyện', 'livestream', 'giải trí', 'anime', 'hoạt hình', 'webtoon', 'manhwa', 'manhua', 'manga', 'comic', 'tiểu thuyết', 'âm nhạc', 'xem phim', 'đọc truyện', 'truyền hình', 'gameshow', 'esports', 'streamer', 'phim hoạt hình', 'show truyền hình',
+  // Hướng dẫn nấu ăn (04/12): chỉ cụm, không dùng 'nấu ăn' đứng một mình
+  // (ad bán đồ bếp hay nhắc nấu ăn — product check chạy trước nên vẫn an toàn).
+  'công thức nấu', 'cách nấu', 'hướng dẫn nấu', 'nấu ăn ngon', 'vào bếp', 'làm món', 'công thức món', 'recipe', 'how to cook', 'cooking tutorial', 'easy recipe', '菜谱', '做菜教程',
+  // Chương trình thực tế / sinh tồn (04/12): chỉ cụm, không dùng 'sinh tồn'
+  // hay 'hoang dã' đứng một mình (tránh bắt nhầm đồ dã ngoại/sinh tồn bán hàng).
+  'chương trình thực tế', 'truyền hình thực tế', 'show thực tế', 'reality show', 'chương trình sinh tồn', 'show sinh tồn', 'survival show', 'sinh tồn nơi hoang dã', 'hoang dã sinh tồn', 'xem trọn bộ', 'tập mới nhất', 'full episode', '真人秀', '荒野求生'];
 const AI_CONTENT_TOKENS = ['tạo bởi ai', 'ai tạo', 'video ai', 'ảnh ai', 'giọng ai', 'nhân vật ai', 'ai vẽ', 'deepfake', 'ai-generated', 'generated by ai', 'made with ai', 'do ai tạo', 'bằng ai'];
 const ENTERTAINMENT_CTAS = ['play game', 'chơi game', 'chơi ngay', 'xem ngay', 'watch now'];
 
@@ -572,18 +587,33 @@ const GAMBLING_WORDS = ['casino', 'poker', 'baccarat', 'roulette', 'blackjack', 
 // đường dẫn — tránh bắt nhầm trang sản phẩm như shop.com/chip-poker;
 // không dùng 'bet' trần để tránh bắt nhầm 'alphabet'/'better').
 const GAMBLING_URL_PATTERNS = ['casino', 'betting', 'slots', 'slot-machine', 'slotgame', 'poker', 'baccarat', 'roulette', 'blackjack', 'jackpot', 'lottery', 'sportsbook', 'gambling', '8xbet', '188bet', 'w88', 'fun88', 'm88', 'bk8', 'fb88', 'kubet', 'jun88', 'new88', 'shbet', 'v9bet', 'hi88', '1xbet', '22bet', 'melbet', 'parimatch', 'bet365', 'bwin', 'rollbit'];
+// Thương hiệu cờ bạc trong TÊN PAGE (04/12, BUG-2): page cờ bạc thường
+// để nguyên thương hiệu ở tên page ("Oxibet Casino", "Jamul Casino",
+// "Sport & Casino - bet365 Nederland") trong khi text/CTA/link sạch nên
+// detector cũ (chỉ text/headline/CTA/domain) bỏ sót. Chỉ lấy cụm
+// thương hiệu không mơ hồ — không dùng 'bet'/'w88'/'m88' trần trong tên
+// page để tránh bắt nhầm page bán hàng ("Betty Shop", "Shop M88" đồ
+// gia dụng...). 'bet' NGUYÊN TỪ trong tên page thì tính ở nhánh từ đơn
+// bên dưới (cùng tầng GAMBLING_WORDS, vẫn chịu veto CTA mua hàng).
+const GAMBLING_PAGE_BRANDS = ['bet365', '188bet', '8xbet', '1xbet', '22bet', 'melbet', 'parimatch', 'sportsbook', 'kubet', 'shbet', 'v9bet', 'fb88', 'fun88', 'jun88', 'new88', 'hi88', 'rollbit'];
 function hasGamblingSign(ad) {
   const text = normalize((ad.text || '') + ' ' + (ad.headline || ''));
   const cta = String(ad.cta || '').toLowerCase().trim();
   const link = String(ad.link || ad.landing_url || '').toLowerCase();
+  const pageName = normalize(ad.page_name || '');
   if (GAMBLING_STRONG_PATTERNS.some((re) => re.test(text) || re.test(cta))) return true;
   // Chỉ check TÊN MIỀN (không check đường dẫn): tránh bắt nhầm trang
   // sản phẩm có đường dẫn chứa từ cờ bạc (vd shop.com/chip-poker).
   const linkDomain = extractDomain(link);
   if (linkDomain && GAMBLING_URL_PATTERNS.some((p) => linkDomain.includes(p))) return true;
+  // Tên page: cụm mạnh + thương hiệu thì luôn tính (như text/domain);
+  // từ đơn cờ bạc nguyên từ trong tên page tính ở nhánh dưới.
+  if (pageName && GAMBLING_STRONG_PATTERNS.some((re) => re.test(pageName))) return true;
+  if (pageName && GAMBLING_PAGE_BRANDS.some((p) => pageName.includes(p))) return true;
   const hasShopCta = SHOP_CTAS.some((c) => cta === c || cta.includes(c));
   if (hasShopCta) return false;
-  return GAMBLING_WORDS.some((w) => containsWholeWord(text, w) || containsWholeWord(cta, w));
+  return GAMBLING_WORDS.some((w) => containsWholeWord(text, w) || containsWholeWord(cta, w) || containsWholeWord(pageName, w))
+    || containsWholeWord(pageName, 'bet');
 }
 // Emoji (kể cả ⭐ U+2B50) + ký tự biến thể/ZWJ đi kèm emoji.
 const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\uFE0F\u200D]/gu;
@@ -684,7 +714,7 @@ const SERVICE_BLOCKLIST = [
   },
   {
     group: 'education',
-    strong: [/khóa học|tuyển sinh|luyện thi|khóa đào tạo|học tiếng anh|trung tâm tiếng anh|học phí|đăng ký học|học trực tuyến/i, /online course|free course|learn english|masterclass|webinar|enroll|certification|academy|coaching/i],
+    strong: [/khóa học|khoá học|tuyển sinh|luyện thi|khóa đào tạo|học tiếng anh|trung tâm tiếng anh|học phí|đăng ký học|học trực tuyến|học online|lớp học online|đào tạo online/i, /online course|training course|free course|learn english|masterclass|webinar|enroll|certification|academy|coaching/i, /课程|培训课程/],
     weak: ['lớp học', 'học viên', 'ôn thi', 'chứng chỉ', 'bằng cấp', 'giảng viên', 'đào tạo', 'trường học', 'đại học', 'cao đẳng'],
   },
   {
