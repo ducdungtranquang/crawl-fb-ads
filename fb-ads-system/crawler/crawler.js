@@ -36,13 +36,11 @@ const KEYWORD_TIMEOUT = parseInt(process.env.KEYWORD_TIMEOUT || '180000', 10);
 const IDLE_TIMEOUT = parseInt(process.env.IDLE_TIMEOUT || '40000', 10);
 const KEYWORD_HARD_TIMEOUT = parseInt(process.env.KEYWORD_HARD_TIMEOUT || '300000', 10);
 const MAX_RETRIES_PER_KEYWORD = 2;
-// [SEA 03/12/2026] Crawl Dong Nam A theo nuoc: SEA_MODE='after' (mac dinh:
-// chay list VN nhu cu roi chay chu trinh SEA TH->ID->KH->LA), 'only' (chi
-// SEA), 'off' (tat SEA, hanh vi nhu truoc). Moi nuoc toi da
-// SEA_COUNTRY_MAX_HOURS gio, nghi SEA_REST_MINUTES phut + reset Chrome giua
-// cac nuoc (nguoi IP + giai phong RAM).
-const SEA_MODE_RAW = (process.env.SEA_MODE || 'after').toLowerCase();
-const SEA_MODE = ['after', 'only', 'off'].includes(SEA_MODE_RAW) ? SEA_MODE_RAW : 'after';
+// [SEA 03/12/2026, bo mode 04/12/2026] Crawler nay CHI chay Dong Nam A
+// theo nuoc (TH->ID->KH->LA), khong con list tieng Viet va khong con
+// SEA_MODE. Moi nuoc toi da SEA_COUNTRY_MAX_HOURS gio, nghi
+// SEA_REST_MINUTES phut + reset Chrome giua cac nuoc (nguoi IP + giai
+// phong RAM).
 const SEA_COUNTRY_MAX_HOURS = parseFloat(process.env.SEA_COUNTRY_MAX_HOURS || '4');
 const SEA_REST_MINUTES = parseFloat(process.env.SEA_REST_MINUTES || '60');
 // [SEA 03/12/2026 vòng 2] Chạy theo vòng: vòng 1 = SEA_ROUND_SIZE từ đầu
@@ -614,140 +612,37 @@ const isDocker = process.env.RUNNING_IN_DOCKER === 'true';
         seaErrors.forEach((e) => console.error('   - ' + e));
         process.exit(1);
     }
-    console.log(`[SEA] SEA_MODE=${SEA_MODE}, mỗi nước tối đa ${SEA_COUNTRY_MAX_HOURS}h/block, nghỉ giữa các block ${SEA_REST_MINUTES} phút, vòng ${SEA_ROUND_SIZE} từ/nước, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ, thứ tự: ${SEA_COUNTRIES.map((c) => c.code).join(' -> ')}.`);
+    console.log(`[SEA] Chỉ chạy Đông Nam Á — mỗi nước tối đa ${SEA_COUNTRY_MAX_HOURS}h/block, nghỉ giữa các block ${SEA_REST_MINUTES} phút, vòng ${SEA_ROUND_SIZE} từ/nước, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ, thứ tự: ${SEA_COUNTRIES.map((c) => c.code).join(' -> ')}.`);
     let context = await createBrowserContext(isDocker);
 
-    const keywords = [
-    // --- Gia dung & Nha cua ---
-    'nhà bếp', 'đồ nấu ăn', 'máy xay', 'nồi chiên', 'máy ép',
-    'ấm siêu tốc', 'máy hút bụi', 'robot hút bụi', 'máy lọc', 'máy tạo ẩm',
-    'quạt', 'máy sưởi', 'đèn', 'đèn led', 'nội thất',
-    'sofa', 'ghế', 'bàn', 'giường', 'nệm',
-    'chăn ga gối', 'rèm cửa', 'hộp đựng đồ', 'khay đựng', 'vệ sinh',
-    'cây lau nhà', 'chổi', 'nước giặt', 'khuôn làm bánh', 'thớt',
-    'bộ dao', 'nồi', 'chảo', 'bình nước', 'bình giữ nhiệt',
-    'hộp cơm', 'kệ bếp', 'đồ bếp', 'đồ gia dụng', 'gia dụng',
-    'nhà thông minh', 'khóa cửa', 'camera an ninh', 'chuông cửa', 'vòi sen',
-    'vòi nước', 'phòng tắm', 'gương', 'thảm', 'thảm trải sàn',
-    'đồ trang trí', 'tranh treo tường', 'chậu cây', 'vườn', 'dụng cụ',
-    'máy khoan', 'hộp dụng cụ', 'thang', 'ổ cắm điện', 'pin',
-    'cục sạc', 'dây cáp',
-    // --- Da nang & Tien ich ---
-    'đa năng', 'đa công dụng', 'tiện lợi', 'gấp gọn', 'cầm tay',
-    'di động', 'điều chỉnh được', 'tái sử dụng', 'chống nước', 'không dây',
-    'sạc lại được', 'nhỏ gọn', 'mini', 'đồ tiện ích', 'giá đỡ',
-    'chân đế', 'giá treo', 'ốp lưng', '2 trong 1', '3 trong 1',
-    'du lịch', 'ngoài trời',
-    // --- Hat giong & Lam vuon ---
-    'hạt giống', 'cây trồng', 'hạt giống rau', 'hạt giống hoa', 'thảo mộc',
-    'trái cây', 'trồng rau', 'giống rau', 'thuần chủng', 'trồng cây',
-    'làm vườn', 'chậu trồng cây', 'đất trồng', 'phân bón', 'nhà kính',
-    'thủy canh', 'mầm', 'bộ trồng cây', 'cây bonsai', 'sen đá',
-    'cây trong nhà',
-    // --- My pham & Lam dep ---
-    'mỹ phẩm', 'trang điểm', 'chăm sóc da', 'serum', 'kem dưỡng ẩm',
-    'kem chống nắng', 'son môi', 'mascara', 'kẻ mắt', 'kem nền',
-    'concealer', 'phấn má', 'phấn mắt', 'sơn móng tay', 'nước hoa',
-    'hương thơm', 'dầu gội', 'dầu xả', 'chăm sóc tóc', 'dầu dưỡng tóc',
-    'ủ tóc', 'râu', 'cạo râu', 'dao cạo', 'làm trắng răng',
-    'kem đánh răng', 'làm trắng', 'chống lão hóa', 'collagen', 'vitamin c',
-    'retinol', 'mặt nạ', 'sữa rửa mặt', 'toner', 'sữa dưỡng thể',
-    'sữa tắm', 'xà phòng', 'lăn khử mùi', 'làm đẹp', 'làm nail',
-    'nối mi', 'lông mày', 'son bóng', 'máy sấy tóc', 'máy duỗi tóc',
-    'máy uốn tóc', 'tinh dầu',
-    // --- Mua sam & Khuyen mai ---
-    'mua ngay', 'ship nhanh', 'freeship', 'giảm giá', 'sale',
-    'khuyến mãi', 'xả kho', 'flash sale', 'bán chạy nhất', 'hàng mới về',
-    'quà tặng', 'quà tết', 'combo', 'deal', 'ưu đãi',
-    'mã giảm giá', 'giá rẻ', 'đặt hàng ngay', 'có hạn', 'độc quyền',
-    'cao cấp', 'đang hot', 'xu hướng', 'siêu sale', 'phải có',
-    'đánh giá cao', 'hoàn tiền', 'deal sốc', 'combo ưu đãi', 'hàng về lại',
-    'giảm 50%', 'giảm sâu',
-    // --- Dien tu ---
-    'điện thoại', 'tai nghe', 'airpod', 'loa', 'loa kéo',
-    'đồng hồ', 'máy tính bảng', 'laptop', 'máy ảnh', 'flycam',
-    'máy chiếu', 'sạc dự phòng', 'bàn phím', 'chuột máy tính', 'màn hình',
-    'tivi', 'loa thanh', 'bluetooth', 'micro', 'webcam',
-    'máy in', 'router', 'wifi', 'tivi thông minh',
-    // --- Thoi trang ---
-    'quần áo', 'giày', 'giày sneaker', 'dép sandal', 'giày boot',
-    'váy', 'đầm', 'áo sơ mi', 'quần', 'quần jean',
-    'áo khoác', 'áo hoodie', 'áo thun', 'đồ lót', 'tất',
-    'mũ', 'mũ lưỡi trai', 'khăn quàng', 'găng tay', 'thắt lưng',
-    'ví', 'túi xách', 'balo', 'vali', 'kính râm',
-    'trang sức', 'dây chuyền', 'nhẫn', 'bông tai', 'vòng tay',
-    'thời trang', 'áo dài', 'đồ thể thao', 'quần legging', 'đồ bơi',
-    'đồ ngủ', 'dép lê', 'giày cao gót',
-    // --- Suc khoe & The hinh ---
-    'dinh dưỡng', 'vitamin', 'protein', 'men vi sinh', 'dầu cá',
-    'omega', 'magie', 'kẽm', 'thảo dược', 'trà',
-    'mật ong', 'thải độc', 'giảm cân', 'ăn kiêng', 'keto',
-    'thuần chay', 'hữu cơ', 'sức khỏe', 'thể hình', 'phòng gym',
-    'yoga', 'tạ tay', 'dây kháng lực', 'máy chạy bộ', 'tập thể dục',
-    'massage', 'tư thế', 'chỉnh hình', 'giảm đau', 'giấc ngủ',
-    'gối', 'chăn', 'thảm yoga', 'súng massage', 'đai lưng',
-    'máy lọc nước',
-    // --- Me & Be ---
-    'em bé', 'sơ sinh', 'đồ chơi', 'bỉm', 'xe đẩy',
-    'bình sữa', 'đồ bầu', 'trẻ em', 'đồ ăn dặm', 'chăm sóc bé',
-    'giày trẻ em', 'cặp sách', 'camera bé', 'cũi', 'địu em bé',
-    // --- Thu cung ---
-    'thú cưng', 'chó', 'mèo', 'hạt chó', 'hạt mèo',
-    'lược chải', 'tắm pet', 'dây dắt chó', 'vòng cổ', 'cát mèo',
-    'chim', 'cá', 'giường thú cưng', 'khay ăn', 'bánh thưởng',
-    'bể cá',
-    // --- Thuc pham ---
-    'đồ ăn vặt', 'cà phê', 'sô cô la', 'gia vị', 'nước sốt',
-    'mì', 'gạo', 'trái cây sấy', 'các loại hạt', 'kẹo',
-    'đồ uống', 'nước ép', 'nước tăng lực', 'thanh protein', 'granola',
-    'yến mạch', 'bơ đậu phộng', 'dầu oliu', 'dầu dừa', 'làm bánh',
-    'rau sạch', 'ăn sạch', 'không gluten',
-    // --- Xe co ---
-    'ô tô', 'camera hành trình', 'rửa xe', 'ghế ô tô', 'lốp xe',
-    'chăm sóc xe', 'xe máy', 'xe đạp', 'mũ bảo hiểm', 'đạp xe',
-    'sạc ô tô', 'kẹp xe', 'bọc ghế xe', 'lót sàn', 'đánh bóng',
-    // --- The thao & Ngoai troi ---
-    'thể thao', 'chạy bộ', 'leo núi', 'cắm trại', 'câu cá',
-    'bơi lội', 'quần vợt', 'golf', 'bóng rổ', 'bóng đá',
-    'ván trượt', 'lướt sóng', 'trượt tuyết', 'tập luyện', 'tập gym',
-    'lều', 'túi ngủ', 'áo mưa', 'ô', 'thùng giữ lạnh',
-    'dã ngoại', 'nướng bbq', 'bếp nướng',
-    ];
-
-    if (SEA_MODE !== 'only') {
-        context = await runKeywordList(context, keywords, 'ALL', null, null);
-    }
-
-    if (SEA_MODE !== 'off') {
-        // [SEA vòng 2] Chia từ khóa mỗi nước thành các vòng SEA_ROUND_SIZE
-        // từ: vòng 1 chạy hết các nước theo thứ tự rồi mới sang vòng 2.
-        // Nghỉ + reset Chrome giữa các block, trừ block cuối cùng của
-        // vòng cuối.
-        const roundsPerCountry = SEA_COUNTRIES.map((c) => splitRounds(c.keywords, SEA_ROUND_SIZE));
-        const totalRounds = Math.max(0, ...roundsPerCountry.map((r) => r.length));
-        const blocks = [];
-        for (let r = 0; r < totalRounds; r++) {
-            for (let b = 0; b < SEA_COUNTRIES.length; b++) {
-                const slice = roundsPerCountry[b][r];
-                if (slice && slice.length) blocks.push({ round: r + 1, block: SEA_COUNTRIES[b], slice });
-            }
+    // [SEA vòng 2] Chia từ khóa mỗi nước thành các vòng SEA_ROUND_SIZE
+    // từ: vòng 1 chạy hết các nước theo thứ tự rồi mới sang vòng 2.
+    // Nghỉ + reset Chrome giữa các block, trừ block cuối cùng của
+    // vòng cuối.
+    const roundsPerCountry = SEA_COUNTRIES.map((c) => splitRounds(c.keywords, SEA_ROUND_SIZE));
+    const totalRounds = Math.max(0, ...roundsPerCountry.map((r) => r.length));
+    const blocks = [];
+    for (let r = 0; r < totalRounds; r++) {
+        for (let b = 0; b < SEA_COUNTRIES.length; b++) {
+            const slice = roundsPerCountry[b][r];
+            if (slice && slice.length) blocks.push({ round: r + 1, block: SEA_COUNTRIES[b], slice });
         }
-        for (let bi = 0; bi < blocks.length; bi++) {
-            const { round, block, slice } = blocks[bi];
-            console.log(`\n🌏 [SEA] Vòng ${round}/${totalRounds} — block ${block.code} (${block.label}) — ${slice.length} từ khóa, tối đa ${SEA_COUNTRY_MAX_HOURS}h, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ. (${new Date().toISOString()})`);
-            context = await runKeywordList(context, slice, block.code, Date.now(), SEA_COUNTRY_MAX_HOURS * 3600 * 1000, SEA_MAX_ADS_PER_KEYWORD);
-            console.log(`🌏 [SEA] Xong vòng ${round}/${totalRounds} block ${block.code} (${block.label}). (${new Date().toISOString()})`);
-            if (bi < blocks.length - 1) {
-                console.log(`😴 [SEA] Nghỉ ${SEA_REST_MINUTES} phút + reset Chrome trước block tiếp theo (nguội IP, giải phóng RAM)...`);
-                try { await context.close(); } catch { }
-                const restEnd = Date.now() + SEA_REST_MINUTES * 60 * 1000;
-                while (Date.now() < restEnd) {
-                    const remainMin = Math.ceil((restEnd - Date.now()) / 60000);
-                    console.log(`😴 [SEA] Còn ~${remainMin} phút nghỉ...`);
-                    await new Promise((resolve) => setTimeout(resolve, Math.min(10 * 60 * 1000, restEnd - Date.now())));
-                }
-                context = await createBrowserContext(isDocker);
+    }
+    for (let bi = 0; bi < blocks.length; bi++) {
+        const { round, block, slice } = blocks[bi];
+        console.log(`\n🌏 [SEA] Vòng ${round}/${totalRounds} — block ${block.code} (${block.label}) — ${slice.length} từ khóa, tối đa ${SEA_COUNTRY_MAX_HOURS}h, trần ${SEA_MAX_ADS_PER_KEYWORD} ads/từ. (${new Date().toISOString()})`);
+        context = await runKeywordList(context, slice, block.code, Date.now(), SEA_COUNTRY_MAX_HOURS * 3600 * 1000, SEA_MAX_ADS_PER_KEYWORD);
+        console.log(`🌏 [SEA] Xong vòng ${round}/${totalRounds} block ${block.code} (${block.label}). (${new Date().toISOString()})`);
+        if (bi < blocks.length - 1) {
+            console.log(`😴 [SEA] Nghỉ ${SEA_REST_MINUTES} phút + reset Chrome trước block tiếp theo (nguội IP, giải phóng RAM)...`);
+            try { await context.close(); } catch { }
+            const restEnd = Date.now() + SEA_REST_MINUTES * 60 * 1000;
+            while (Date.now() < restEnd) {
+                const remainMin = Math.ceil((restEnd - Date.now()) / 60000);
+                console.log(`😴 [SEA] Còn ~${remainMin} phút nghỉ...`);
+                await new Promise((resolve) => setTimeout(resolve, Math.min(10 * 60 * 1000, restEnd - Date.now())));
             }
+            context = await createBrowserContext(isDocker);
         }
     }
 
