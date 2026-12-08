@@ -13,6 +13,12 @@
 //   5. Tai anh loi (HTTP 403/404, timeout, ...) thi LOG ly do ra console
 //      (them 11/11/2026 sau vu skip ~44% ad moi: truoc day tai loi tra
 //      null lang le nen khong phan biet duoc voi loi upload R2).
+//   6. Ad video het URL anh ung vien trong JSON (payload Library thieu
+//      video_preview_image_url — gap nhieu o ad DNA, TH ~60% video) thi
+//      thu lay poster tu DOM trang Library (anh preview trong card, roi
+//      chup frame video o giay 1) — VIDEO-POSTER 08/12/2026, xem
+//      captureVideoPosterFromDom. Chi chay khi ad co video; moi loi deu
+//      tra null de crawler.js fallback video URL tam nhu cu.
 //
 // Ad cu thieu thumbnail duoc crawl lai thu lay (xem saveAdAndDetailDirectly
 // trong crawler.js), nen khi R2 bat lai thi anh duoc lap dan.
@@ -101,6 +107,170 @@ function isVideoThumbnailUrl(url) {
     return /\.mp4(\?|$)/i.test(String(url || ''));
 }
 
+// [VIDEO-POSTER 08/12] Ad video không có URL ảnh ứng viên trong JSON
+// (payload Library thiếu video_preview_image_url — gặp nhiều ở ad ĐNA,
+// TH ~60% video): thử lấy poster từ DOM trang Library rồi chụp frame video.
+// Chỉ chạy khi ad có video; mọi lỗi đều trả null để crawler.js fallback
+// video URL tạm như cũ — thumbnail không bao giờ được làm chết crawl.
+// VIDEO_POSTER_MODE (env, đọc mỗi lần gọi — đổi không cần restart):
+//   'dom' (mặc định): poster URL rồi screenshot; 'poster': chỉ poster URL;
+//   'off': tắt hẳn.
+function videoPosterMode() {
+    const m = String(process.env.VIDEO_POSTER_MODE || 'dom').toLowerCase().trim();
+    return m === 'off' || m === 'poster' ? m : 'dom';
+}
+
+// Bỏ query khỏi URL video (oe=/token hết hạn) để cùng 1 creative có cùng
+// key R2 dù mỗi lần crawl URL khác token.
+function stripUrlQuery(u) {
+    try { const x = new URL(u); return x.origin + x.pathname; } catch { return String(u || '').split('?')[0]; }
+}
+
+// Hàm chạy TRONG trang (page.evaluate): tìm card của ad theo id rồi lấy
+// poster của video / ảnh preview trong card. Tự chứa (chỉ dùng document)
+// nên test được trực tiếp với DOM giả — xem test-video-poster.cjs.
+function findPosterEval(adId) {
+    const id = String(adId);
+    const anchors = Array.from(document.querySelectorAll('a[href*="ads/library/"]'))
+        .filter((a) => (a.getAttribute('href') || '').includes('id=' + id));
+    if (!anchors.length) return null;
+    let card = anchors[0];
+    for (let i = 0; i < 10 && card.parentElement; i++) {
+        card = card.parentElement;
+        if (card.querySelector('video') || card.querySelector('img')) break;
+    }
+    const video = card.querySelector('video');
+    let posterUrl = null;
+    if (video) posterUrl = video.getAttribute('poster') || null;
+    if (!posterUrl) {
+        const imgs = Array.from(card.querySelectorAll('img'))
+            .map((im) => ({ src: im.getAttribute('src') || im.currentSrc || '', w: im.naturalWidth || 0 }))
+            .filter((x) => x.src && /scontent|fbcdn/i.test(x.src) && x.w >= 200);
+        if (imgs.length) posterUrl = imgs[0].src;
+    }
+    return { posterUrl, hasVideo: !!video };
+}
+
+// Hàm chạy TRONG trang: đánh dấu video trong card của ad để lấy handle.
+// Trả true nếu tìm thấy video.
+function markVideoEval(adId) {
+    const id = String(adId);
+    const anchors = Array.from(document.querySelectorAll('a[href*="ads/library/"]'))
+        .filter((a) => (a.getAttribute('href') || '').includes('id=' + id));
+    if (!anchors.length) return false;
+    let card = anchors[0];
+    for (let i = 0; i < 10 && card.parentElement; i++) {
+        card = card.parentElement;
+        if (card.querySelector('video')) break;
+    }
+    const video = card.querySelector('video');
+    if (!video) return false;
+    video.setAttribute('data-muse-poster', '1');
+    return true;
+}
+
+// Hàm chạy TRÊN element video (handle.evaluate): seek tới giây 1 rồi báo
+// xong (true) / không seek được (false). Timeout 2.5s để không kẹt crawl.
+function seekVideoEval(v) {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+        setTimeout(() => finish(false), 2500);
+        try {
+            v.muted = true;
+            v.preload = 'auto';
+            const seek = () => {
+                try {
+                    const d = v.duration;
+                    if (!d || !isFinite(d)) return finish(false);
+                    v.addEventListener('seeked', () => finish(true), { once: true });
+                    v.currentTime = Math.min(1, Math.max(0, d - 0.1));
+                } catch { finish(false); }
+            };
+            if (v.readyState >= 1) seek();
+            else v.addEventListener('loadedmetadata', seek, { once: true });
+        } catch { finish(false); }
+    });
+}
+
+async function findVideoPosterInDom(page, adId) {
+    if (!page || typeof page.evaluate !== 'function') return null;
+    try {
+        if (typeof page.waitForSelector === 'function') {
+            await page.waitForSelector(`a[href*="ads/library/?id=${adId}"]`, { timeout: 1500 }).catch(() => null);
+        }
+        return await page.evaluate(findPosterEval, String(adId));
+    } catch {
+        return null;
+    }
+}
+
+async function screenshotVideoFrame(page, adId) {
+    if (!page || typeof page.evaluate !== 'function' || typeof page.$ !== 'function') return null;
+    try {
+        const marked = await page.evaluate(markVideoEval, String(adId));
+        if (!marked) return null;
+        const handle = await page.$('video[data-muse-poster="1"]');
+        if (!handle) return null;
+        try {
+            await handle.evaluate(seekVideoEval);
+            const buf = await handle.screenshot({ type: 'jpeg', quality: 75, timeout: 5000 });
+            return buf && buf.length ? buf : null;
+        } finally {
+            try { await handle.evaluate((el) => el.removeAttribute('data-muse-poster')); } catch { /* ignore */ }
+        }
+    } catch {
+        return null;
+    }
+}
+
+// Upload buffer ảnh (screenshot frame) lên R2 theo key, thu lại 1 lần
+// khi lỗi như downloadThumbnail.
+async function uploadPosterBuffer(buffer, key) {
+    if (await r2ThumbnailExists(key)) return r2PublicUrl(key);
+    let url = await uploadThumbnailToR2(buffer, key);
+    if (!url) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        url = await uploadThumbnailToR2(buffer, key);
+    }
+    return url || null;
+}
+
+// Lấy poster video từ DOM: (1) URL poster/ảnh preview trong card -> tải
+// như ảnh thường; (2) không có URL thì screenshot frame video ở giây 1.
+// Trả { local: null, r2 } hoặc null. Mọi lỗi đều nuốt để không ảnh hưởng
+// luồng crawl chính.
+async function captureVideoPosterFromDom(page, ad, adId) {
+    const mode = videoPosterMode();
+    if (mode === 'off') return null;
+    if (!isR2Enabled()) { warnR2DisabledOnce(); return null; }
+    try {
+        const found = await findVideoPosterInDom(page, adId);
+        if (found && found.posterUrl) {
+            const thumb = await downloadThumbnail(page, found.posterUrl, adId);
+            if (thumb && (thumb.r2 || thumb.local)) {
+                console.log(`[thumb] Ad ${adId}: lấy được poster video từ DOM (${shortUrl(found.posterUrl)})`);
+                return thumb;
+            }
+        }
+        if (mode === 'poster') return null;
+        if (!found || !found.hasVideo) return null;
+        const shot = await screenshotVideoFrame(page, adId);
+        if (!shot) return null;
+        const videoUrl = videoUrlForAd(ad);
+        const key = thumbnailKeyFor(videoUrl ? stripUrlQuery(videoUrl) : ('video-poster:' + adId));
+        const r2Url = await uploadPosterBuffer(shot, key);
+        if (r2Url) {
+            console.log(`[thumb] Ad ${adId}: chụp frame video từ DOM, upload R2 (${shortUrl(r2Url)})`);
+            return { local: null, r2: r2Url };
+        }
+        return null;
+    } catch (err) {
+        console.warn(`[thumb] Ad ${adId}: lấy poster video từ DOM lỗi (${err && err.message ? err.message : 'unknown'})`);
+        return null;
+    }
+}
+
 // Thu tung URL ung vien cho den khi co thumbnail.
 // Chi can 1 URL het han / timeout thi thu URL ke tiep, khong bo cuoc ngay.
 async function downloadThumbnailForAd(page, ad, adId) {
@@ -112,7 +282,14 @@ async function downloadThumbnailForAd(page, ad, adId) {
         const thumb = await downloadThumbnail(page, url, adId);
         if (thumb && (thumb.r2 || thumb.local)) return thumb;
     }
+    // [VIDEO-POSTER 08/12] Hết URL ứng viên mà ad có video: thử lấy poster
+    // từ DOM trang Library (ảnh preview trong card, rồi chụp frame video).
+    // Ad không có video thì crawler.js bỏ qua như cũ.
+    if (videoUrlForAd(ad)) {
+        const domThumb = await captureVideoPosterFromDom(page, ad, adId);
+        if (domThumb && (domThumb.r2 || domThumb.local)) return domThumb;
+    }
     return { local: null, r2: null };
 }
 
-module.exports = { downloadThumbnail, thumbnailCandidatesForAd, downloadThumbnailForAd, hasThumbnail, videoUrlForAd, isVideoThumbnailUrl, isR2Enabled, getR2Status };
+module.exports = { downloadThumbnail, thumbnailCandidatesForAd, downloadThumbnailForAd, hasThumbnail, videoUrlForAd, isVideoThumbnailUrl, isR2Enabled, getR2Status, captureVideoPosterFromDom, findVideoPosterInDom, screenshotVideoFrame, uploadPosterBuffer, videoPosterMode, stripUrlQuery, findPosterEval, markVideoEval, seekVideoEval };
