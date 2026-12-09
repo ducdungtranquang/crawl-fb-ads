@@ -1796,6 +1796,16 @@ function isCountryIndustrySpendCount(q, countQuery) {
     return industryBranches === 1;
 }
 
+// Đếm trên tập ad_archive_id $in (đường text qua ES): hint index unique để
+// Mongo point-lookup từng ID thay vì quét lát nước/ngành rồi FETCH kiểm tra
+// membership (BUG-4: đếm $in + is_new_ad từng 20-40s). Chỉ fire khi $in
+// không rỗng; mọi shape không $in giữ nguyên thứ tự predicate cũ.
+function isArchiveIdInCount(q, countQuery) {
+    if (!countQuery || typeof countQuery !== 'object' || Array.isArray(countQuery)) return false;
+    const ids = countQuery.ad_archive_id;
+    return !!ids && typeof ids === 'object' && !Array.isArray(ids) && Array.isArray(ids.$in) && ids.$in.length > 0;
+}
+
 // Options cho countDocuments của /api/ads/search: luôn maxTimeMS 30s;
 // thêm hint idx_countries_rep_start chỉ khi đếm VN một mình,
 // hint idx_industry_rep_start chỉ khi đếm ngành một mình,
@@ -1812,7 +1822,8 @@ function isCountryIndustrySpendCount(q, countQuery) {
 // làm thay đổi hành vi của các shape cũ.
 function resolveCountOptions(countQuery, q) {
     const opts = { maxTimeMS: COUNT_MAX_TIME_MS };
-    if (isIndustryAloneCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
+    if (isArchiveIdInCount(q, countQuery)) opts.hint = 'ad_archive_id_unique';
+    else if (isIndustryAloneCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
     else if (isCountryAloneCount(q, countQuery)) opts.hint = COUNTRY_ALONE_COUNT_INDEX;
     else if (isOtherSpendCount(q, countQuery)) opts.hint = OTHER_SPEND_COUNT_INDEX;
     else if (isCountryNewAdsCount(q, countQuery)) opts.hint = COUNTRY_NEW_ADS_COUNT_INDEX;
@@ -2535,6 +2546,24 @@ function initSearchServer(dbInstance) {
                 let candidateIds = null;
                 try {
                     const candHint = resolveCandidateFindHint(q);
+                    // Count-first gate (fix text-slow 09/12): đếm tập ứng viên
+                    // trước khi fetch — đếm qua index (COUNT_SCAN, không FETCH)
+                    // nên rẻ, trong khi fetch 150k doc để rồi vượt cap là phí
+                    // tới 20s (vd text+VN: tập ~206k, luôn vượt cap 150k).
+                    // Đếm > cap thì bỏ qua fetch, rơi thẳng về đường cũ.
+                    // Đếm lỗi (kể cả timeout) thì fail-open: lấy như cũ.
+                    let candidateOverCap = false;
+                    try {
+                        const gateOpts = { maxTimeMS: SEARCH_FIND_MAX_TIME_MS };
+                        if (candHint) gateOpts.hint = candHint;
+                        const candidateCount = await adsCol.countDocuments(query, gateOpts);
+                        if (candidateCount > PRESET_KEYWORD_CANDIDATE_MAX) candidateOverCap = true;
+                    } catch (gateErr) {
+                        console.warn('[Search API] Đếm tập ứng viên lỗi, lấy như cũ:', gateErr.message);
+                    }
+                    if (candidateOverCap) {
+                        console.warn('[Search API] Tập ứng viên quá lớn, bỏ qua fetch, fallback đường cũ.');
+                    }
                     const runCandidateFind = (useHint) => {
                         const cursor = adsCol.find(query)
                             .project({ ad_archive_id: 1 })
@@ -2544,7 +2573,10 @@ function initSearchServer(dbInstance) {
                         return cursor.toArray();
                     };
                     let candidateDocs;
-                    if (candHint) {
+                    if (candidateOverCap) {
+                        // Bỏ qua fetch: candidateIds giữ null -> fallback đường cũ.
+                        candidateDocs = null;
+                    } else if (candHint) {
                         try {
                             candidateDocs = await runCandidateFind(true);
                         } catch (hintErr) {
@@ -2555,7 +2587,9 @@ function initSearchServer(dbInstance) {
                     } else {
                         candidateDocs = await runCandidateFind(false);
                     }
-                    if (candidateDocs.length > PRESET_KEYWORD_CANDIDATE_MAX) {
+                    if (candidateDocs === null) {
+                        // overCap: không lấy ứng viên, fallback đường cũ.
+                    } else if (candidateDocs.length > PRESET_KEYWORD_CANDIDATE_MAX) {
                         console.warn('[Search API] Tập ứng viên preset+từ khóa quá lớn, fallback đường cũ:', candidateDocs.length);
                     } else {
                         candidateIds = [...new Set(candidateDocs.map((d) => d.ad_archive_id).filter((v) => v != null).map(String))];
@@ -2653,7 +2687,9 @@ function initSearchServer(dbInstance) {
             // vì quét index nước/ngành rồi FETCH hàng chục nghìn doc kiểm
             // tra membership (BUG-4). Hint lỗi (index đổi tên/thiếu) thì
             // chạy lại không hint 1 lần; lỗi timeout thì không chạy lại
-            // (cùng mẫu countSearchTotal). Đường cũ không hint.
+            // (cùng mẫu countSearchTotal). SỬA 09/12 (fix-text-slow): đường cũ
+            // (ES trả $in tối đa 5000 ID) cũng hint — cùng shape $in, cùng lý
+            // do BUG-4; chỉ khi KHÔNG có $in mới chạy không hint.
             const runFind = (useHint) => {
                 const cursor = adsCol.find(query)
                     .project({
@@ -2671,7 +2707,7 @@ function initSearchServer(dbInstance) {
             };
             const findIds = query.ad_archive_id && Array.isArray(query.ad_archive_id.$in) ? query.ad_archive_id.$in : null;
             let results;
-            if (presetKeywordPathUsed && findIds && findIds.length) {
+            if (findIds && findIds.length) {
                 try {
                     results = await runFind(true);
                 } catch (hintErr) {
@@ -2998,7 +3034,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
