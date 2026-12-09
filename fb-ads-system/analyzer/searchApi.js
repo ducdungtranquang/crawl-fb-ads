@@ -1166,6 +1166,23 @@ const COUNTRY_SPEND_COUNT_INDEX = 'idx_countries_rep_start';
 // ĐÃ TỒN TẠI từ 26/11 (không cần tạo index mới, không tốn slot 64) nhưng chưa
 // từng được hint ở đâu trong searchApi — chỉ được nhắc trong 1 comment.
 const SPEND_TIER_COUNT_INDEX = 'idx_spend_tier_rep_start';
+// Index compound (nước, mức chi tiêu) cho đếm VN+spend (xem isVietnamSpendCount):
+// key {countries_lower, estimated_spend, is_group_rep, creative_rank,
+// start_date, last_seen} — đếm covered, chỉ quét lát (VN, tier), không FETCH
+// kiểm tra nước như idx_spend_tier_rep_start. ĐÃ CÓ trong create-indexes.js
+// từ 12/11 (redefine 17/11, PR #46) nhưng KHÔNG có trong analyzer.js
+// ensureIndexes — phải kiểm chứng live bằng getIndexes() trước khi tin
+// (xem README gói fix 09/12). Hint sai tên index -> countSearchTotal
+// fallback không hint nên an toàn cả khi index chưa có trên DB.
+const COUNTRY_SPEND_TIER_COUNT_INDEX = 'idx_country_spend_tier_rep_start';
+// Index compound (nước, ngành) cho đếm 1 nước + 1 ngành (+ spend tùy chọn),
+// xem isCountryIndustrySpendCount: key {countries_lower, industry,
+// is_group_rep, creative_rank, start_date, last_seen} — đếm quét lát
+// (nước, ngành) đã biết nhỏ (~19-28k ad VN/ngành, đo 09/12), chỉ FETCH
+// kiểm tra spend trong lát đó. Cũng đã có trong create-indexes.js từ 12/11
+// (redefine 17/11), cũng KHÔNG có trong analyzer.js ensureIndexes — kiểm
+// chứng live bằng getIndexes() (xem README gói fix 09/12).
+const COUNTRY_INDUSTRY_COMPOUND_INDEX = 'idx_country_industry_rep_start';
 
 function isNonEmptyParam(v) {
     if (v === undefined || v === null) return false;
@@ -1632,18 +1649,24 @@ function isCountrySpendCount(q, countQuery) {
     return true;
 }
 
-// Đếm VN + mức chi tiêu (không ngành/text/preset) — follow-up của #66:
-// live test 08/12: VN+HIGH/MEDIUM/LOW cả 3 đều treo >60s ở "Đang đếm..."
-// (count maxTimeMS 30s timeout -> total null), trong khi TH/ID+HIGH chỉ ~5s.
-// Gốc: isCountrySpendCount hint idx_countries_rep_start -> quét toàn bộ ~196k
-// ad VN rồi FETCH kiểm tra spend. Hint spend-first quét lát tier toàn cục
-// thay vì lát VN. CHỈ áp cho VN: VN là nước duy nhất đã chứng minh timeout
-// (196k ad, gấp ~9 lần TH 22k); nước nhỏ giữ hint nước cũ vì lát nước của
-// chúng nhỏ hơn lát tier toàn cục, đổi hint có thể làm chậm hơn. Nếu một
-// nước khác lớn tới mức VN thì mở rộng danh sách ở đây. VN+spend hiện đã
-// timeout nên patch này không thể làm tệ hơn trải nghiệm hiện tại — chỉ có
-// thể nhanh lên, hoặc vẫn timeout như cũ (khi đó cần đo tổng từng tier,
-// Lệnh 1b, rồi bàn index khác).
+// Đếm VN + mức chi tiêu (không ngành/text/preset) — follow-up của #66,
+// SỬA 09/12 (fix-search-hangs): #67 đã deploy (md5 c35cf448 xác nhận trên VM
+// 17:44 09/12) nhưng live test sau FULL 17:35-17:43 cho thấy VN+HIGH/MEDIUM
+// VẪN treo >75s ở "Đang đếm...", trong khi VN+LOW về 4.342 ad. Gốc: hint
+// spend-first (#67) vẫn chưa đủ — idx_spend_tier_rep_start không có
+// countries_lower trong key nên đếm phải FETCH từng doc trong lát tier TOÀN
+// CỤC để kiểm tra nước; lát HIGH/MEDIUM toàn cục quá lớn nên không xong
+// trong 30s (lát LOW nhỏ nên lọt). Hint đúng là index compound
+// idx_country_spend_tier_rep_start {countries_lower, estimated_spend, ...}:
+// đếm covered, chỉ quét lát (VN, tier). Index này đã có trong
+// create-indexes.js từ 12/11 (redefine 17/11) nhưng KHÔNG có trong
+// analyzer.js ensureIndexes — kiểm chứng live bằng getIndexes(); nếu chưa
+// có trên DB thì tạo theo lệnh trong README gói fix 09/12 (kiểm tra slot
+// 64 trước). Hint sai tên -> countSearchTotal fallback không hint nên
+// patch này không thể làm tệ hơn trải nghiệm hiện tại.
+// CHỈ áp cho VN: VN là nước duy nhất đã chứng minh timeout (206k ad);
+// nước nhỏ giữ hint nước cũ vì lát nước của chúng nhỏ hơn lát tier toàn
+// cục, đổi hint có thể làm chậm hơn.
 function isVietnamSpendCount(q, countQuery) {
     if (!q || typeof q !== 'object') return false;
     if (!countQuery || typeof countQuery !== 'object' || Array.isArray(countQuery)) return false;
@@ -1699,13 +1722,19 @@ function isVietnamSpendCount(q, countQuery) {
 }
 
 // Đếm 1 nước + 1 ngành + mức chi tiêu (combo 7: VN + home_living + HIGH) —
-// cùng shape với isCountryIndustryCount nhưng BẮT BUỘC có spend tier, và hint
-// sang idx_spend_tier_rep_start (spend đứng đầu) thay vì idx_industry_rep_start:
-// index ngành không có countries_lower trong key, và estimated_spend nằm sau 2
-// field range (start_date, last_seen) nên không bound được — planner phải FETCH
-// toàn bộ ad home_living để kiểm tra nước+spend. Chỉ hint khi lát HIGH nhỏ hơn
-// hẳn lát ngành (xem Lệnh 1b trong DIAGNOSIS-CORRECTION.md); nếu HIGH không nhỏ
-// thì giữ hint ngành cũ. Kiểm tra 2 lớp như isCountryIndustryCount.
+// cùng shape với isCountryIndustryCount nhưng BẮT BUỘC có spend tier.
+// SỬA 09/12 (fix-search-hangs): hint cũ (#66) sang idx_spend_tier_rep_start
+// (spend đứng đầu) KHÔNG đủ — live test sau FULL 17:35-17:43: đếm combo này
+// treo >75s, list về 0. Gốc: index spend-first không có countries_lower lẫn
+// industry trong key nên đếm phải FETCH từng doc trong lát HIGH toàn cục để
+// kiểm tra nước+ngành. Hint đúng là index compound
+// idx_country_industry_rep_start {countries_lower, industry, is_group_rep,
+// creative_rank, start_date, last_seen}: đếm chỉ quét lát (nước, ngành) đã
+// biết nhỏ (VN+home_living 23.741 ad, đo 09/12), chỉ FETCH kiểm tra spend
+// trong lát đó. Index này đã có trong create-indexes.js từ 12/11 (redefine
+// 17/11) nhưng KHÔNG có trong analyzer.js ensureIndexes — kiểm chứng live
+// bằng getIndexes() (xem README gói fix 09/12). Kiểm tra 2 lớp như
+// isCountryIndustryCount.
 function isCountryIndustrySpendCount(q, countQuery) {
     if (!q || typeof q !== 'object') return false;
     if (!countQuery || typeof countQuery !== 'object' || Array.isArray(countQuery)) return false;
@@ -1773,8 +1802,12 @@ function isCountryIndustrySpendCount(q, countQuery) {
 // hint idx_other_rep_start chỉ khi đếm OTHER + mức chi tiêu,
 // hint idx_new_ad_rep_country_start chỉ khi đếm 1 nước + Ad mới,
 // hint idx_industry_rep_start chỉ khi đếm 1 ngành + mức chi tiêu,
-// hint idx_spend_tier_rep_start chỉ khi đếm 1 nước + 1 ngành + mức chi tiêu,
-// hint idx_spend_tier_rep_start chỉ khi đếm VN + mức chi tiêu (không ngành).
+// hint idx_country_industry_rep_start chỉ khi đếm 1 nước + 1 ngành + mức chi tiêu,
+// hint idx_industry_rep_start chỉ khi đếm 1 nước + 1 ngành (không spend, không đổi),
+// hint idx_country_spend_tier_rep_start chỉ khi đếm VN + mức chi tiêu (không ngành).
+// (SỬA 09/12: 2 hint spend-first của #66/#67 đổi sang index compound — xem
+// isVietnamSpendCount / isCountryIndustrySpendCount; index compound đã có
+// trong create-indexes.js, kiểm chứng live bằng getIndexes().)
 // Các predicate loại trừ lẫn nhau theo cấu trúc param nên thứ tự không
 // làm thay đổi hành vi của các shape cũ.
 function resolveCountOptions(countQuery, q) {
@@ -1784,9 +1817,9 @@ function resolveCountOptions(countQuery, q) {
     else if (isOtherSpendCount(q, countQuery)) opts.hint = OTHER_SPEND_COUNT_INDEX;
     else if (isCountryNewAdsCount(q, countQuery)) opts.hint = COUNTRY_NEW_ADS_COUNT_INDEX;
     else if (isIndustrySpendCount(q, countQuery)) opts.hint = INDUSTRY_SPEND_COUNT_INDEX;
-    else if (isCountryIndustrySpendCount(q, countQuery)) opts.hint = SPEND_TIER_COUNT_INDEX;
+    else if (isCountryIndustrySpendCount(q, countQuery)) opts.hint = COUNTRY_INDUSTRY_COMPOUND_INDEX;
     else if (isCountryIndustryCount(q, countQuery)) opts.hint = COUNTRY_INDUSTRY_COUNT_INDEX;
-    else if (isVietnamSpendCount(q, countQuery)) opts.hint = SPEND_TIER_COUNT_INDEX;
+    else if (isVietnamSpendCount(q, countQuery)) opts.hint = COUNTRY_SPEND_TIER_COUNT_INDEX;
     else if (isCountrySpendCount(q, countQuery)) opts.hint = COUNTRY_SPEND_COUNT_INDEX;
     return opts;
 }
@@ -1815,11 +1848,15 @@ function resolveCandidateFindHint(q) {
         return COUNTRY_NEW_ADS_COUNT_INDEX;
     }
     if (presets.length) return null;
-    // Combo 6 (text + 1 nước + spend, không ngành/preset): lát HIGH nhỏ hơn hẳn
-    // lát nước (~140k ad VN) nên quét spend-first rồi FETCH kiểm tra nước rẻ hơn
-    // quét nước-first rồi FETCH kiểm tra spend. Chỉ khi có spend tier và không
+    // Combo 6 (text + 1 nước + spend, không ngành/preset).
+    // SỬA 09/12 (fix-search-hangs): hint cũ (#66) sang spend-first KHÔNG đủ —
+    // find ứng viên phải FETCH từng doc trong lát tier TOÀN CỤC để kiểm tra
+    // nước, lát HIGH/MEDIUM quá lớn nên kẹt 20s rồi rơi về đường cũ (vd
+    // "a"+VN+HIGH). Hint đúng là index compound (nước, spend):
+    // idx_country_spend_tier_rep_start — chỉ quét lát (nước, tier); FETCH
+    // lấy ad_archive_id chỉ trong lát đó. Chỉ khi có spend tier và không
     // ngành — có ngành thì giữ hint ngành cũ (tập ngành nhỏ hơn tập nước).
-    if (!normalizeIndustryValues(q.industry).length && normalizeSpendTiers(q.estimated_spend).length) return SPEND_TIER_COUNT_INDEX;
+    if (!normalizeIndustryValues(q.industry).length && normalizeSpendTiers(q.estimated_spend).length) return COUNTRY_SPEND_TIER_COUNT_INDEX;
     if (normalizeIndustryValues(q.industry).length === 1) return COUNTRY_INDUSTRY_COUNT_INDEX;
     return COUNTRY_ALONE_COUNT_INDEX;
 }
@@ -2961,7 +2998,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
