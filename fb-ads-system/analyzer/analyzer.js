@@ -1597,6 +1597,99 @@ async function syncToElasticsearch(esClient, analyzedAds) {
   return allOk;
 }
 
+// Sửa đại diện nhóm duplicate (09/12/2026): ad đến trong lúc FULL, sau
+// khi pass 1 quét xong, thì pass 2 không có entry trong groupMap nên coi
+// mỗi ad là nhóm riêng (duplicate_group_size=1, is_group_rep=true cho
+// cả nhóm) → trang search hiện trùng nhau cả trang. Bước này chạy cuối
+// FULL (sau flushBatch cuối), gom lại đúng mỗi nhóm 1 đại diện theo đúng
+// luật chọn của accumulateGroupMap (ưu tiên ảnh thật .jpg, rồi chạy sớm
+// nhất, hòa thì id nhỏ nhất thắng), hạ cờ các bản sao và sửa kích thước
+// nhóm. Idempotent: nhóm nào đã đúng (1 đại diện) thì không chạm.
+// Phạm vi: chỉ sửa nhóm có >1 đại diện. Nhóm pass 1 chỉ thấy 1 phần
+// (1 đại diện đúng nhưng size thiếu) thì cờ vẫn đúng nên list chỉ hiện
+// 1 thẻ — size thiếu là lệch hiển thị nhỏ, ngoài phạm vi lần này.
+// Mongo là nguồn thật; ES chỉ đồng bộ best-effort (lỗi ES không làm
+// hỏng FULL, ES sẽ tự lành ở lần sync theo batch của FULL sau).
+async function repairGroupReps(analyzedAdsCol, esClient) {
+  let groupsFixed = 0;
+  let adsDemoted = 0;
+  let brokenKeys;
+  try {
+    brokenKeys = await analyzedAdsCol.aggregate([
+      { $match: { duplicate_group_key: { $ne: null }, is_group_rep: true } },
+      { $group: { _id: '$duplicate_group_key', repCount: { $sum: 1 } } },
+      { $match: { repCount: { $gt: 1 } } },
+      { $project: { _id: 1 } }
+    ]).toArray();
+  } catch (err) {
+    console.warn('⚠️ [Repair Reps] Không quét được nhóm trùng, bỏ qua bước sửa:', err?.message || err);
+    return { groupsFixed: 0, adsDemoted: 0, skipped: true };
+  }
+  if (!brokenKeys || brokenKeys.length === 0) {
+    console.log('✅ [Repair Reps] Không có nhóm nào thừa đại diện.');
+    return { groupsFixed: 0, adsDemoted: 0 };
+  }
+  const demotedIds = [];
+  for (const { _id: key } of brokenKeys) {
+    if (key == null) continue;
+    try {
+      const members = await analyzedAdsCol.find(
+        { duplicate_group_key: key },
+        { projection: { ad_archive_id: 1, start_date: 1, first_seen: 1, thumbnail_r2: 1, is_group_rep: 1, duplicate_group_size: 1 } }
+      ).toArray();
+      if (!members || members.length < 2) continue;
+      // Chọn 1 đại diện — cùng luật với accumulateGroupMap.
+      let rep = null;
+      for (const m of members) {
+        const id = m.ad_archive_id ? String(m.ad_archive_id) : null;
+        if (!id) continue;
+        const hasThumb = hasRealThumbnail(m);
+        const startMs = groupStartMsOf(m);
+        const takeOver = !rep
+          || (hasThumb && !rep.hasThumb)
+          || (hasThumb === rep.hasThumb && (startMs < rep.startMs || (startMs === rep.startMs && String(id) < String(rep.id))));
+        if (takeOver) rep = { id, hasThumb, startMs };
+      }
+      if (!rep) {
+        console.warn(`⚠️ [Repair Reps] Bỏ qua nhóm ${key}: không có thành viên nào có ID.`);
+        continue;
+      }
+      const size = members.length;
+      const demotedHere = members.filter(m => m.is_group_rep === true && String(m.ad_archive_id) !== rep.id);
+      await analyzedAdsCol.bulkWrite([
+        { updateMany: { filter: { duplicate_group_key: key, ad_archive_id: { $ne: rep.id } }, update: { $set: { is_group_rep: false, duplicate_group_size: size } } } },
+        { updateMany: { filter: { duplicate_group_key: key, ad_archive_id: rep.id }, update: { $set: { is_group_rep: true, duplicate_group_size: size } } } }
+      ]);
+      groupsFixed += 1;
+      adsDemoted += demotedHere.length;
+      for (const m of demotedHere) demotedIds.push(String(m.ad_archive_id));
+    } catch (err) {
+      console.warn(`⚠️ [Repair Reps] Bỏ qua nhóm ${key}:`, err?.message || err);
+    }
+  }
+  // Đồng bộ ES best-effort: chỉ hạ cờ các ad vừa bị hạ (ES không phải
+  // nguồn thật; lỗi ở đây không được làm hỏng FULL).
+  if (demotedIds.length > 0 && esClient && typeof esClient.bulk === 'function') {
+    try {
+      for (let s = 0; s < demotedIds.length; s += 1000) {
+        const operations = demotedIds.slice(s, s + 1000).flatMap(id => [
+          { update: { _index: ELASTIC_INDEX, _id: String(id) } },
+          { doc: { is_group_rep: false } }
+        ]);
+        const response = await esClient.bulk({ refresh: false, operations });
+        if (response && response.errors) {
+          const failed = (response.items || []).filter(it => it.update?.error).slice(0, 5);
+          console.warn('⚠️ [Repair Reps] ES có document lỗi (hiện 5 đầu):', JSON.stringify(failed).slice(0, 1000));
+        }
+      }
+    } catch (err) {
+      console.warn('⚠️ [Repair Reps] Đồng bộ ES thất bại (Mongo đã sửa xong, ES sẽ tự lành ở FULL sau):', err?.message || err);
+    }
+  }
+  console.log(`🔧 [Repair Reps] Đã sửa ${groupsFixed} nhóm, hạ ${adsDemoted} bản sao xuống không-đại-diện.`);
+  return { groupsFixed, adsDemoted };
+}
+
 async function ensureIndexExists(esClient) {
   const exists = await esClient.indices.exists({ index: ELASTIC_INDEX });
   if (exists) return false;
@@ -1830,6 +1923,11 @@ async function main() {
       await flushBatch();
     }
 
+    // Sửa đại diện nhóm duplicate (09/12): ad đến giữa FULL, sau pass 1,
+    // bị pass 2 gắn đại diện hết → gom lại mỗi nhóm 1 đại diện (xem
+    // repairGroupReps). Chạy sau pass 2, trước log hoàn thành.
+    await repairGroupReps(analyzedAdsCol, esClient);
+
     if (totalProcessed > 0) {
       console.log(`✅ [Analyzer] Hoàn thành! Đã phân tích an toàn tổng cộng ${totalProcessed} quảng cáo.`);
     } else {
@@ -1849,4 +1947,4 @@ main().then(() => process.exit(0)).catch((err) => {
 
 
 // Export để test (không đổi hành vi chạy standalone: main() đã chạy ở trên).
-module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
+module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, repairGroupReps, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
