@@ -2306,6 +2306,75 @@ async function fillSimilarAds(col, tiers, page, limit, projection, sourceDupText
     return picked.slice((page - 1) * limit, page * limit);
 }
 
+// ===== ĐỘ TƯƠI DỮ LIỆU (10/12/2026): GET /api/freshness =====
+// FE hiện "Cập nhật X giờ trước" + "Y ad mới hôm nay" — FE không tự tính
+// được 2 số toàn cục này từ 20 doc trên trang nên backend tính sẵn.
+// Đơn vị: ms epoch. analyzed_at/first_seen đều là ms (analyzer gán
+// analyzed_at = Date.now(); first_seen là ms — analyzer.js dòng 344:
+// (Date.now() - first_seen) / (1000*3600) ra số giờ).
+// last_updated_at = max(analyzed_at) trên analyzed_ads (thời điểm FULL gần
+// nhất xong). new_ads_today = số ad first_seen >= 00:00 hôm nay (giờ
+// Asia/Saigon, UTC+7, không DST). Không thêm index trong PR này: query max
+// analyzed_at quét collection (index hiện có chỉ có {score:-1,
+// analyzed_at:-1}, analyzed_at không đứng đầu) nên lần tính đầu có thể mất
+// vài giây — mitigated bằng cache 10 phút; count first_seen dùng được
+// idx_crawler_first_seen {first_seen:-1}.
+const FRESHNESS_CACHE_TTL_MS = 10 * 60 * 1000;
+const FRESHNESS_COMPUTE_TIMEOUT_MS = 5000;
+const SAIGON_OFFSET_MS = 7 * 3600 * 1000;
+
+// 00:00 hôm nay theo giờ Asia/Saigon (ms epoch). Dùng mẹo dịch UTC (+7h)
+// để không phụ thuộc múi giờ hệ thống của server.
+function startOfTodaySaigonMs(nowMs) {
+    const shifted = new Date(nowMs + SAIGON_OFFSET_MS);
+    const dayStartShifted = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
+    return dayStartShifted - SAIGON_OFFSET_MS;
+}
+
+function freshnessTimeoutAfter(ms) {
+    return new Promise((_, reject) => setTimeout(() => reject(new Error('freshness compute timeout')), ms));
+}
+
+// Tính 2 số tươi từ Mongo. Trả nulls khi lỗi/timeout — không bao giờ throw.
+async function computeFreshness(adsCol, nowMs, timeoutMs) {
+    try {
+        const startOfToday = startOfTodaySaigonMs(nowMs);
+        const [latest, newToday] = await Promise.race([
+            Promise.all([
+                adsCol.find({}, { projection: { analyzed_at: 1 } }).sort({ analyzed_at: -1 }).limit(1).toArray(),
+                adsCol.countDocuments({ first_seen: { $gte: startOfToday } }),
+            ]),
+            freshnessTimeoutAfter(typeof timeoutMs === 'number' ? timeoutMs : FRESHNESS_COMPUTE_TIMEOUT_MS),
+        ]);
+        const lastDoc = Array.isArray(latest) && latest.length ? latest[0] : null;
+        const lastUpdatedAt = lastDoc && typeof lastDoc.analyzed_at === 'number' ? lastDoc.analyzed_at : null;
+        const newAdsToday = typeof newToday === 'number' ? newToday : null;
+        return { last_updated_at: lastUpdatedAt, new_ads_today: newAdsToday };
+    } catch (e) {
+        console.warn('[Freshness] Tính độ tươi lỗi:', e && e.message);
+        return { last_updated_at: null, new_ads_today: null };
+    }
+}
+
+// Cache in-memory TTL 10 phút cho /api/freshness (module-level; reset để test).
+const freshnessCache = { at: 0, value: null };
+function resetFreshnessCache() { freshnessCache.at = 0; freshnessCache.value = null; }
+async function getFreshness(adsCol, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    if (freshnessCache.value && now - freshnessCache.at < FRESHNESS_CACHE_TTL_MS) {
+        return freshnessCache.value;
+    }
+    const fresh = await computeFreshness(adsCol, now);
+    // Tính lỗi -> trả cache cũ nếu có, không thì nulls; không cache nulls
+    // để lần sau thử lại ngay (tránh kẹt 10 phút ở nulls).
+    if (fresh.last_updated_at === null && fresh.new_ads_today === null) {
+        return freshnessCache.value || fresh;
+    }
+    freshnessCache.at = now;
+    freshnessCache.value = fresh;
+    return fresh;
+}
+
 function initSearchServer(dbInstance) {
     const esClient = new Client({ node: process.env.ELASTICSEARCH_URL || 'http://localhost:9200' });
     const ELASTIC_INDEX = 'fb_ads_analyzer';
@@ -2933,6 +3002,17 @@ function initSearchServer(dbInstance) {
     });
 
     /**
+     * 🟢 API: ĐỘ TƯƠI DỮ LIỆU (10/12/2026) — FE hiện "Cập nhật X giờ
+     * trước" + "Y ad mới hôm nay". Auth theo middleware chung
+     * checkSpecialHeader (như mọi route khác). Không bao giờ trả 500 hay
+     * treo: lỗi/timeout -> nulls (hoặc cache cũ). Cache in-memory 10 phút.
+     */
+    app.get('/api/freshness', async (req, res) => {
+        const fresh = await getFreshness(adsCol);
+        return res.json({ last_updated_at: fresh.last_updated_at, new_ads_today: fresh.new_ads_today });
+    });
+
+    /**
      * 🟢 API 1c: DANH MỤC NGÀNH NGHỀ (để FE map filter, không cần hardcode)
      */
     app.get('/api/ads/industries', async (req, res) => {
@@ -3135,7 +3215,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
