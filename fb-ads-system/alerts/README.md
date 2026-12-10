@@ -9,6 +9,9 @@ Bot: **@ads_spy_tool_bot** (`t.me/ads_spy_tool_bot`).
    lần đầu: 24h trước).
 2. Lấy `alert_follows` đang active + `telegram_links` status active + plan từng
    user (bảng Supabase `user_profiles` — xem `PLAN_SOURCE` trong code).
+   Quy tắc 1 user = tối đa 1 Telegram đang liên kết: `telegram_links.user_id`
+   là PRIMARY KEY nên mỗi user chỉ có 1 chat nhận báo (worker gom theo
+   user_id); FE chặn link mới khi đang active với chat khác — xem DESIGN.md.
 3. Quét `analyzed_ads` (Mongo `fb_ads_analyzer`) lấy ad có `first_seen` trong
    cửa watermark, khớp từng follow (chỉ khớp **cụm đúng**, không fallback
    token-AND — xem NOTES.md). **Cổng "chỉ báo ad nổi bật"**: theo dõi **từ
