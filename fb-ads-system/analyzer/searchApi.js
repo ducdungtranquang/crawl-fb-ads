@@ -1388,6 +1388,75 @@ function isOtherSpendCount(q, countQuery) {
     return true;
 }
 
+
+// Đếm OTHER + 1 ngành (bug 10/12: OTHER+home_living chỉ 2.652 ad nhưng đếm
+// ~30s): câu đếm gồm {filter_signals.is_other: true, $and: [is_group_rep,
+// last_seen tươi, creative_rank $in, industry $in]}. Không predicate nào
+// fire cho shape này (isCountryIndustryCount loại 'other'; isIndustryAloneCount
+// đòi không lọc nước + industry top-level mà handler không bao giờ tạo;
+// isOtherSpendCount đòi spend) nên đếm chạy không hint, planner có thể quét
+// lát OTHER ~321k rồi FETCH từng doc kiểm industry (field không có trong
+// idx_other_rep_start). Ép hint idx_industry_rep_start: lát ngành nhỏ hơn
+// nhiều so với lát OTHER, mọi field trừ is_other đều nằm trong index đó
+// (chỉ is_other cần FETCH từng doc). CHỈ áp cho câu ĐẾM; list find() giữ
+// nguyên planner (đo lại bằng explain sau deploy trước khi đụng find).
+function isOtherIndustryCount(q, countQuery) {
+    if (!q || typeof q !== 'object') return false;
+    if (!countQuery || typeof countQuery !== 'object' || Array.isArray(countQuery)) return false;
+    // (1a) Đúng nước 'other' + đúng 1 ngành, KHÔNG spend.
+    const codes = normalizeCountryCodes(q.country);
+    if (codes.length !== 1 || codes[0] !== 'other') return false;
+    if (normalizeIndustryValues(q.industry).length !== 1) return false;
+    // (1b) Không filter nào khác có hiệu lực.
+    if (isNonEmptyParam(q.text)) return false;
+    if (isNonEmptyParam(q.date_from) || isNonEmptyParam(q.date_to)) return false;
+    if (isNonEmptyParam(q.level)) return false;
+    if (normalizeSpendTiers(q.estimated_spend).length) return false;
+    if (isFiniteNumberParam(q.min_spend_usd) || isFiniteNumberParam(q.max_spend_usd)) return false;
+    if (isFiniteNumberParam(q.min_score) || isFiniteNumberParam(q.max_score)) return false;
+    if (isFiniteNumberParam(q.min_trending_score)) return false;
+    if (normalizeFunnelValues(q.funnel).length) return false;
+    if (isNonEmptyParam(q.scaling_level)) return false;
+    if (isNonEmptyParam(q.page_name)) return false;
+    if (isNonEmptyParam(q.domain)) return false;
+    if (q.is_active !== undefined) return false;
+    if (normalizePresetNames(q.filter).length) return false;
+    // (2a) countQuery phải có cờ is_other=true top-level.
+    if (countQuery['filter_signals.is_other'] !== true) return false;
+    // (2b) Top-level chỉ được có is_other và $and.
+    for (const k of Object.keys(countQuery)) {
+        if (k !== 'filter_signals.is_other' && k !== '$and') return false;
+    }
+    // (2c) Mọi nhánh $and là điều kiện mặc định, cộng đúng 1 nhánh industry.
+    const ands = countQuery.$and;
+    if (!Array.isArray(ands) || !ands.length) return false;
+    let industryBranches = 0;
+    for (const c of ands) {
+        if (!c || typeof c !== 'object' || Array.isArray(c)) return false;
+        const keys = Object.keys(c);
+        if (keys.length !== 1) return false;
+        if (keys[0] === 'is_group_rep') { if (c.is_group_rep !== true) return false; continue; }
+        if (keys[0] === 'last_seen') {
+            const v = c.last_seen;
+            if (!v || typeof v !== 'object' || !Number.isFinite(v.$gte)) return false;
+            continue;
+        }
+        if (keys[0] === 'creative_rank') {
+            const v = c.creative_rank;
+            if (!v || typeof v !== 'object' || !Array.isArray(v.$in) || !v.$in.length) return false;
+            continue;
+        }
+        if (keys[0] === 'industry') {
+            const v = c.industry;
+            if (!v || typeof v !== 'object' || !Array.isArray(v.$in) || !v.$in.length) return false;
+            industryBranches++;
+            continue;
+        }
+        return false;
+    }
+    return industryBranches === 1;
+}
+
 // Đếm 1 nước + preset Ad mới (29/11): explain live cho thấy planner chọn
 // idx_countries_rep_start rồi FETCH 158.680 doc VN để kiểm tra is_new_ad
 // (đếm 92,6s > trần 30s -> total=null -> FE kẹt "Đang đếm..."). Sau khi
@@ -1826,6 +1895,7 @@ function resolveCountOptions(countQuery, q) {
     else if (isIndustryAloneCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
     else if (isCountryAloneCount(q, countQuery)) opts.hint = COUNTRY_ALONE_COUNT_INDEX;
     else if (isOtherSpendCount(q, countQuery)) opts.hint = OTHER_SPEND_COUNT_INDEX;
+    else if (isOtherIndustryCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
     else if (isCountryNewAdsCount(q, countQuery)) opts.hint = COUNTRY_NEW_ADS_COUNT_INDEX;
     else if (isIndustrySpendCount(q, countQuery)) opts.hint = INDUSTRY_SPEND_COUNT_INDEX;
     else if (isCountryIndustrySpendCount(q, countQuery)) opts.hint = COUNTRY_INDUSTRY_COMPOUND_INDEX;
@@ -3034,7 +3104,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
