@@ -10,6 +10,8 @@
  *   2. Qua Supabase REST (service_role) lấy `alert_follows` đang active +
  *      `telegram_links` status active + plan từng user (xem getUserPlan).
  *   3. Quét `analyzed_ads` (Mongo) lấy ad có `first_seen > watermark`, khớp từng follow.
+ *      Theo dõi từ khóa mặc định CHỈ báo ad nổi bật (xem NOTABLE_* ở dưới);
+ *      theo dõi page báo mọi ad mới nhưng tin nhắn đánh dấu ad nổi bật.
  *   4. Gom theo user, kiểm tra giới hạn plan, gửi qua Telegram Bot API.
  *   5. Ghi `alert_runs`. CHỈ tiến watermark khi chạy thành công — lỗi nghiêm trọng
  *      (Supabase/Mongo lỗi trước hoặc trong lúc quét) thì watermark đứng yên để
@@ -59,6 +61,15 @@ const WATERMARK_FALLBACK_MS = 24 * 3600 * 1000; // lần chạy đầu: quét 24
 const MONGO_DB = 'fb_ads_analyzer';
 const ADS_COLLECTION = 'analyzed_ads';
 const SUPABASE_PAGE_LIMIT = 1000; // PostgREST mặc định trả tối đa 1000 dòng/lần đọc
+
+// ---------- Cổng "chỉ báo ad nổi bật" (patch 2026-12-10, lên PR #77) ----------
+// User quan tâm hàng win / ad nổi bật chứ không cần list ad mới:
+//   - Theo dõi từ khóa: mặc định CHỈ báo ad nổi bật.
+//   - Theo dõi page: báo mọi ad mới, nhưng tin nhắn đánh dấu ad nổi bật.
+// Lưu ý: ad mới thường chưa kịp có cờ winner/scale (FULL tính theo tuổi ad),
+// nên tín hiệu thực tế chủ yếu là nhân bản >= 2 và score.
+const NOTABLE_MIN_DUPLICATES = 2; // duplicate_group_size >= 2 = đang được nhân bản
+const NOTABLE_MIN_SCORE = 12; // score >= 12 (cùng ngưỡng Weekly Winner)
 
 // ---------------------------------------------------------------------------
 // Tiện ích nhỏ
@@ -250,11 +261,52 @@ function matchesStructured(ad, filters) {
   return true;
 }
 
+/** Ad nổi bật = có tín hiệu win: đang được nhân bản, hoặc score cao, hoặc đã
+ * vào cờ winner/scale của FULL. Thỏa BẤT KỲ điều kiện nào là đủ. */
+function isNotableAd(ad) {
+  if (!ad) return false;
+  const dup = typeof ad.duplicate_group_size === 'number' ? ad.duplicate_group_size : 0;
+  if (dup >= NOTABLE_MIN_DUPLICATES) return true;
+  const score = typeof ad.score === 'number' ? ad.score : 0;
+  if (score >= NOTABLE_MIN_SCORE) return true;
+  const fs = ad.filter_signals || {};
+  return fs.is_weekly_winner === true || fs.is_ready_to_scale === true;
+}
+
+/** Lý do nổi bật — dòng ngắn hiện trong tin nhắn. Lấy lý do đầu tiên thỏa,
+ * theo thứ tự: nhân bản -> score -> cờ winner/scale. Ad thường -> null. */
+function notableReason(ad) {
+  if (!isNotableAd(ad)) return null;
+  const dup = typeof ad.duplicate_group_size === 'number' ? ad.duplicate_group_size : 0;
+  if (dup >= NOTABLE_MIN_DUPLICATES) return `🔥 Đang nhân bản: ${dup} bản`;
+  const score = typeof ad.score === 'number' ? ad.score : 0;
+  if (score >= NOTABLE_MIN_SCORE) return `Điểm ${score}`;
+  const fs = ad.filter_signals || {};
+  if (fs.is_weekly_winner === true) return 'Winner tuần';
+  if (fs.is_ready_to_scale === true) return 'Sẵn sàng scale';
+  return null;
+}
+
+/** Cờ "chỉ báo ad nổi bật" của 1 follow: cột `only_notable` có giá trị thì
+ * theo cột; follow cũ (chưa có cột / null) thì từ khóa mặc định true,
+ * page mặc định false. */
+function onlyNotableForFollow(follow) {
+  return follow.only_notable ?? (follow.kind === 'keyword');
+}
+
 function matchesFollow(ad, follow) {
   const f = follow.filters || {};
   if (!matchesStructured(ad, f)) return false;
-  if (follow.kind === 'page') return matchesPage(ad, f.page_name || follow.label || '');
-  return matchesKeyword(ad, f.text || '');
+  if (follow.kind === 'page') {
+    if (!matchesPage(ad, f.page_name || follow.label || '')) return false;
+  } else if (!matchesKeyword(ad, f.text || '')) {
+    return false;
+  }
+  // Cổng "chỉ báo ad nổi bật": follow bật chế độ này mà ad không nổi bật thì
+  // không khớp. Mặc định theo kind (từ khóa true / page false) khi follow cũ
+  // chưa có cột only_notable — xem onlyNotableForFollow().
+  if (onlyNotableForFollow(follow) && !isNotableAd(ad)) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +333,9 @@ const ADS_PROJECTION = {
   industry: 1,
   estimated_spend: 1,
   countries_lower: 1,
-  filter_signals: 1,
+  duplicate_group_size: 1, // cổng "chỉ báo ad nổi bật": đang nhân bản >= 2
+  score: 1, // cổng "chỉ báo ad nổi bật": score >= 12
+  filter_signals: 1, // is_other + is_weekly_winner + is_ready_to_scale
 };
 
 async function fetchWindowAds(col, watermarkMs) {
@@ -316,8 +370,10 @@ function truncateMsg(text) {
 
 function buildAdMessage(ad, follow) {
   const f = follow.filters || {};
+  const reason = notableReason(ad); // ad nổi bật thì có dòng lý do; ad thường thì không
   const lines = [
     `🆕 Ad mới • ${ad.page_name || 'Page'}`,
+    reason || null,
     truncateText(ad.text || ad.headline || ad.description || '', 150),
     `Theo dõi: ${follow.label || follow.kind}`,
     `🔗 ${buildSearchLink(f)}`,
@@ -331,7 +387,12 @@ function buildDigestMessage(groups, totalMatched) {
   for (const g of groups) {
     lines.push(`\n— ${g.follow.label || g.follow.kind} (${g.ads.length} ad)`);
     for (const ad of g.ads.slice(0, MAX_ADS_PER_DIGEST)) {
-      lines.push(`• ${ad.page_name || 'Page'} — ${truncateText(ad.text || ad.headline || '', 80)}`);
+      // Theo dõi page báo mọi ad mới: dòng lý do là dấu để user biết ad nào
+      // đáng xem. Theo dõi từ khóa (chỉ nổi bật) thì mọi ad đều có dòng này.
+      const reason = notableReason(ad);
+      lines.push(
+        `• ${ad.page_name || 'Page'} — ${truncateText(ad.text || ad.headline || '', 80)}${reason ? ` — ${reason}` : ''}`
+      );
     }
   }
   lines.push(`\n🔗 Xem trên web: ${buildSearchLink(groups[0].follow.filters || {})}`);
@@ -444,7 +505,7 @@ async function sendWithRetry(sender, chatId, text, sleepFn = sleep) {
 // ---------------------------------------------------------------------------
 async function fetchFollows(sb) {
   return sb.get(
-    `/rest/v1/alert_follows?select=id,user_id,kind,label,filters,is_active,created_at&is_active=eq.true&order=created_at.asc&limit=${SUPABASE_PAGE_LIMIT}`
+    `/rest/v1/alert_follows?select=id,user_id,kind,label,filters,is_active,only_notable,created_at&is_active=eq.true&order=created_at.asc&limit=${SUPABASE_PAGE_LIMIT}`
   );
 }
 
@@ -698,6 +759,8 @@ if (require.main === module) {
 module.exports = {
   PLAN_SOURCE,
   PLAN_UNLIMITED_FOLLOWS,
+  NOTABLE_MIN_DUPLICATES,
+  NOTABLE_MIN_SCORE,
   MAX_MSGS_PER_USER,
   MAX_ADS_PER_DIGEST,
   MAX_MATCHES_PER_FOLLOW,
@@ -712,6 +775,9 @@ module.exports = {
   matchesKeyword,
   matchesPage,
   matchesStructured,
+  isNotableAd,
+  notableReason,
+  onlyNotableForFollow,
   matchesFollow,
   buildWindowQuery,
   fetchWindowAds,

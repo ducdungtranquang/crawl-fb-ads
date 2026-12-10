@@ -11,7 +11,12 @@ Bot: **@ads_spy_tool_bot** (`t.me/ads_spy_tool_bot`).
    user (bảng Supabase `user_profiles` — xem `PLAN_SOURCE` trong code).
 3. Quét `analyzed_ads` (Mongo `fb_ads_analyzer`) lấy ad có `first_seen` trong
    cửa watermark, khớp từng follow (chỉ khớp **cụm đúng**, không fallback
-   token-AND — xem NOTES.md).
+   token-AND — xem NOTES.md). **Cổng "chỉ báo ad nổi bật"**: theo dõi **từ
+   khóa** mặc định chỉ báo ad nổi bật (nhân bản ≥ 2 bản, `score` ≥ 12, hoặc cờ
+   `is_weekly_winner`/`is_ready_to_scale`); theo dõi **page** báo mọi ad mới
+   nhưng tin nhắn đánh dấu ad nổi bật kèm lý do. Cờ đọc từ cột
+   `alert_follows.only_notable` (follow cũ chưa có cột thì mặc định theo
+   kind: từ khóa → true, page → false).
 4. Gom theo user, kiểm tra plan, gửi qua Telegram Bot API:
    - **Unlimited**: tối đa 5 follow, đúng **1 tin digest**.
    - **Ultra**: không giới hạn follow, báo từng ad + 1 tin tóm tắt, tối đa
@@ -84,6 +89,10 @@ from alert_runs order by run_at desc limit 10;
 
 - "Báo tức thì" của Ultra = báo ngay sau job chạy sau FULL đêm, **không phải
   real-time từng phút** (dữ liệu mới nhất chỉ có sau FULL).
+- **Ad mới thường chưa kịp có cờ winner/scale** (FULL tính cờ theo tuổi ad),
+  nên tín hiệu nổi bật thực tế chủ yếu là **nhân bản ≥ 2 bản** và **score ≥
+  12**. Ad mới lên chưa ai nhân bản thì dù hay cũng chưa được báo ở chế độ
+  chỉ-nổi-bật — đó là đánh đổi cố tình để tránh spam list ad mới.
 - Worker KHÔNG làm PayOS auto-recovery như route `/api/user/search-quota` của
   FE (route đó tự sửa profile khi phát hiện thanh toán đã về). Worker đọc
   profile đúng như nó đang là — nếu profile chưa cập nhật thì user bị tính
