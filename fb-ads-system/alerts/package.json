@@ -1,0 +1,1 @@
+{"dependencies":{"mongodb":"^7.3.0"},"description":"One-shot Telegram alert job (Theo dõi) cho ads-spy-tool.tech — quét ad mới sau FULL rồi gửi báo qua bot @ads_spy_tool_bot","engines":{"node":">=20"},"main":"alerts-worker.js","name":"ads-spy-alerts-worker","private":true,"scripts":{"start":"node alerts-worker.js"},"version":"0.1.0"}
