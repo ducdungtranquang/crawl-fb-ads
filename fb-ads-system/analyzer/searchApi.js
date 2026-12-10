@@ -835,6 +835,28 @@ function buildTextSearchQuery(keyword, strict, dedupeEs) {
     return wrap(groups, required);
 }
 
+// Phrase-first (10/12/2026): lượt 1 chỉ match đúng cụm (match_phrase)
+// trên full_text_search, cả 2 variant (có dấu + ASCII không dấu) như lượt
+// strict. Lượt strict cũ gộp cả match_phrase lẫn match AND trong 1 should
+// với minimum_should_match 1 nên ad chỉ có token rời ("ĐỒNG HỒ" + "giảm
+// giá", "Đồng hồ" + "gia dụng" nhờ asciifolding "giá"≡"gia") vẫn lọt.
+// Tách phrase ra lượt riêng: có hit thì dừng, 0 hit mới rơi xuống token-AND.
+// Không đụng asciifolding (giữ recall cho user gõ không dấu).
+function buildPhraseSearchQuery(keyword, dedupeEs) {
+    const kw = String(keyword).trim();
+    const kwAscii = stripViDiacritics(kw);
+    const variants = kwAscii !== kw ? [kw, kwAscii] : [kw];
+    const filter = dedupeEs ? [{ term: { is_group_rep: true } }] : null;
+    const wrap = (should, minimum_should_match) => filter
+        ? { bool: { filter, should, minimum_should_match } }
+        : { bool: { should, minimum_should_match } };
+    const should = [];
+    for (const v of variants) {
+        should.push({ match_phrase: { full_text_search: { query: v, boost: 10 } } });
+    }
+    return wrap(should, 1);
+}
+
 // Dedupe list: mặc định BẬT — list chỉ hiện 1 ad gốc mỗi nhóm duplicate
 // (cùng page + cùng text, do analyzer gom sẵn). Tắt bằng ?dedupe=0 để
 // xem tất cả bản sao. Áp dụng cho cả đường Mongo lẫn ES; khi field nhóm
@@ -989,13 +1011,13 @@ async function searchTextWithinCandidates(esClient, index, keyword, candidateIds
     for (let i = 0; i < candidateIds.length; i += PRESET_KEYWORD_ES_CHUNK) {
         chunks.push(candidateIds.slice(i, i + PRESET_KEYWORD_ES_CHUNK));
     }
-    const runPass = async (strict) => {
+    const runPass = async (query) => {
         const responses = await Promise.all(chunks.map((chunk) => esClient.search({
             index,
             _source: ['ad_archive_id'],
             size: chunk.length,
             track_total_hits: true,
-            query: withIdsFilter(buildTextSearchQuery(keyword, strict, dedupeEs), chunk),
+            query: withIdsFilter(query, chunk),
         })));
         const allHits = [];
         let total = 0;
@@ -1007,8 +1029,11 @@ async function searchTextWithinCandidates(esClient, index, keyword, candidateIds
         }
         return { allHits, total };
     };
-    let { allHits, total } = await runPass(true);
-    if (!allHits.length) ({ allHits, total } = await runPass(false));
+    // Phrase-first: chỉ match đúng cụm; 0 hit mới rơi xuống token-AND (strict)
+    // rồi non-strict như cũ. Total/id trả về là của lượt nào match.
+    let { allHits, total } = await runPass(buildPhraseSearchQuery(keyword, dedupeEs));
+    if (!allHits.length) ({ allHits, total } = await runPass(buildTextSearchQuery(keyword, true, dedupeEs)));
+    if (!allHits.length) ({ allHits, total } = await runPass(buildTextSearchQuery(keyword, false, dedupeEs)));
     allHits.sort((a, b) => (b._score ?? 0) - (a._score ?? 0));
     const ids = [...new Set(allHits.map((hit) => hit?._source?.ad_archive_id || hit?._id).filter(Boolean).map(String))];
     return { ids, total };
@@ -2442,8 +2467,14 @@ function initSearchServer(dbInstance) {
                         track_total_hits: true
                     };
 
-                    let esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) });
+                    // Phrase-first: match đúng cụm trước; 0 hit mới rơi xuống
+                    // token-AND (strict) rồi non-strict như cũ.
+                    let esResponse = await esClient.search({ ...esParams, query: buildPhraseSearchQuery(keyword, esDedupeAvailable) });
                     let hits = esResponse.hits?.hits || [];
+                    if (!hits.length) {
+                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) });
+                        hits = esResponse.hits?.hits || [];
+                    }
                     if (!hits.length) {
                         esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, false, esDedupeAvailable) });
                         hits = esResponse.hits?.hits || [];
@@ -3104,7 +3135,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
