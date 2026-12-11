@@ -1844,6 +1844,14 @@ async function main() {
         { key: { page_name_lower: 1, is_group_rep: 1, start_date: -1 }, name: "idx_page_rep_start" },
         // 17/11 (PR #46): creative_rank tu cuoi key len thu 3 — key cu khong bound duoc rank, dem VN rieng FETCH ~123k doc -> timeout 30s.
         { key: { countries_lower: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_countries_rep_start" },
+        // 11/12/2026: dong bo 2 compound nuoc tu create-indexes.js (truoc day chi
+        // co o do nen FULL khong tu tao, hint searchApi co the tro vao index khong
+        // ton tai). Key PHAI giong het create-indexes.js. Khong them slot moi neu
+        // DB live da co 2 index nay (ensureIndexes bo qua khi trung key); neu chua
+        // co thi day la 2 slot con lai trong ngan sach 62/64 — kiem tra getIndexes()
+        // truoc khi deploy.
+        { key: { countries_lower: 1, industry: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_country_industry_rep_start" },
+        { key: { countries_lower: 1, estimated_spend: 1, is_group_rep: 1, creative_rank: 1, start_date: -1, last_seen: -1 }, name: "idx_country_spend_tier_rep_start" },
         // OTHER (fix 11/11): cờ filter_signals.is_other thay $ne 'vn' —
         // equality boolean dùng được COUNT_SCAN. Giữ countries_lower trong
         // key để đường fallback $ne (trước FULL) vẫn kiểm tra từ index.

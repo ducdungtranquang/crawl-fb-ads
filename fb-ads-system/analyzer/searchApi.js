@@ -683,8 +683,8 @@ function buildSpendCondition(estimatedSpendParam, minSpendUsd, maxSpendUsd) {
     const conds = [];
     const tiers = normalizeSpendTiers(estimatedSpendParam);
     if (tiers.length) conds.push({ estimated_spend: { $in: tiers } });
-    const lo = minSpendUsd !== undefined ? Number(minSpendUsd) : NaN;
-    const hi = maxSpendUsd !== undefined ? Number(maxSpendUsd) : NaN;
+    const lo = numberParamOrNaN(minSpendUsd);
+    const hi = numberParamOrNaN(maxSpendUsd);
     if (Number.isFinite(lo) || Number.isFinite(hi)) {
         const range = {};
         if (Number.isFinite(lo)) range.$gte = lo;
@@ -1215,8 +1215,15 @@ function isNonEmptyParam(v) {
     if (Array.isArray(v)) return v.some((x) => isNonEmptyParam(x));
     return true;
 }
+// Param số rỗng (min_score=) là VẮNG MẶT, không phải 0: Number('') === 0
+// từng biến min_score= thành {score: {$gte: 0}} (và tắt count hint),
+// min_spend_usd= thành {$gte: 0} đẩy tier vào $and.
+function numberParamOrNaN(v) {
+    if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) return NaN;
+    return Number(v);
+}
 function isFiniteNumberParam(v) {
-    return v !== undefined && v !== null && Number.isFinite(Number(v));
+    return Number.isFinite(numberParamOrNaN(v));
 }
 
 // Đếm VN một mình (18/11): planner chọn SAI index cho câu đếm lọc 1 nước
@@ -1900,6 +1907,227 @@ function isArchiveIdInCount(q, countQuery) {
     return !!ids && typeof ids === 'object' && !Array.isArray(ids) && Array.isArray(ids.$in) && ids.$in.length > 0;
 }
 
+
+// ===== HINT RESOLVER DÙNG CHUNG LIST + COUNT + CANDIDATE (11/12/2026) =====
+// Vì sao: (1) list không-text trước đây KHÔNG BAO GIỜ có hint — với ~61
+// index trên analyzed_ads, planner phải chạy thử (trial) rất nhiều plan
+// mỗi khi shape chưa có trong plan cache (restart/FULL/plan cache bị đẩy):
+// mock 100k đo được list LA+sort scaling 4.437ms khi không hint so với
+// ~10ms khi hint đúng index, cùng tập kết quả; (2) 2 hint count cũ khóa
+// nước nhỏ vào index thiếu field lọc (nước+ngành -> index ngành không có
+// countries_lower; nước+spend ngoài VN -> index nước không có
+// estimated_spend) nên count phải FETCH lát toàn cục/lát nước; (3) mọi
+// combo preset+filter thêm/active/date/full bộ lọc mất hint hoàn toàn.
+// Resolver này chọn index theo shape THẬT của query (cờ preset đọc từ
+// query, không đoán từ param), riêng cho 'list' (ưu tiên index cho sẵn
+// thứ tự sort để dừng ở limit) và 'count' (ưu tiên lát hẹp/covered).
+// Không đổi query/ngữ nghĩa: hint chỉ đổi đường đi. Index thiếu/đổi tên
+// -> caller fallback không hint (trừ timeout, không chạy lại cho chậm gấp
+// đôi). Shape không chắc (nhiều nước, $or chữ, OTHER+nước, preset tuned
+// có $or...) trả null để planner tự chọn như cũ. scaling_level KHÔNG xét:
+// param đó không vào query (đã bỏ 26/11) nên không có lý do tắt hint.
+// Các predicate is*Count cũ giữ lại cho tương thích test, không còn quyết
+// định hint.
+const NEW_AD_COMBO_INDEX = 'idx_new_ad_rep_combo';
+const SCALE_COMBO_INDEX = 'idx_scale_rep_combo';
+const WINNER_COMBO_INDEX = 'idx_winner_rep_combo';
+const OTHER_REP_INDEX = 'idx_other_rep_start';
+const PAGE_REP_INDEX = 'idx_page_rep_start';
+const DOMAIN_REP_INDEX = 'idx_domain_rep_start';
+const GROUP_REP_START_INDEX = 'idx_group_rep_last_seen_start';
+// Sort thủ công không preset/không lọc hẹp: quét index sort tới limit rẻ
+// hơn FETCH+SORT toàn bộ lát nước (chi phí ~ limit/mật độ, không ~ cỡ nước).
+const MANUAL_SORT_INDEXES = {
+    scaling_score: 'idx_scaling_score_rep_start',
+    estimated_spend_usd: 'idx_group_rep_spend',
+    estimated_reach: 'reach_sort',
+    trending_score: 'trending_sort',
+};
+// $exists khi sort rankFirst: chỉ preset_priority. creative_rank đã bị
+// bound bởi {creative_rank: {$in: [0,1]}} (hoặc [0,1,2]) trong cùng query
+// nên $exists của nó thừa về mặt logic — bỏ để index bound được rank sạch.
+const RANK_FIRST_EXISTS_FIELDS = ['preset_priority'];
+
+function queryFlagPresets(query, q) {
+    const flags = [];
+    const map = { 'filter_signals.is_new_ad': 'new_ads', 'filter_signals.is_ready_to_scale': 'ready_to_scale', 'filter_signals.is_weekly_winner': 'weekly_winner' };
+    if (query && Array.isArray(query.$and)) {
+        for (const c of query.$and) for (const k of Object.keys(map)) if (c && c[k] === true) flags.push(map[k]);
+        return flags;
+    }
+    // Gọi không kèm query (test cũ): suy từ param như trước.
+    return normalizePresetNames(q && q.filter).filter((p) => FLAG_PRESET_NAMES.has(p) && presetUsesFlag(p, q));
+}
+function hasBlockingOr(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some(hasBlockingOr);
+    if (Array.isArray(node.$or)) {
+        const domainOr = node.$or.every((b) => b && typeof b === 'object'
+            && Object.keys(b).length === 1 && ('domain_lower' in b || 'domain' in b));
+        if (!domainOr) return true;
+    }
+    return Object.values(node).some((v) => v && typeof v === 'object' && !(v instanceof RegExp) && hasBlockingOr(v));
+}
+
+// Ngành preset_priority=0 (analyzer.js PRESET_PRIORITY_INDUSTRIES). Combo
+// new xếp (preset_priority, rank, start) nên lọc 1 ngành KHÔNG thuộc nhóm
+// này buộc phải quét qua toàn bộ lát priority 0 trước khi gặp doc đầu tiên
+// (mock 100k: LA+new+pets k5.025, VN+new+gambling k5.062; lát compound
+// k73/k85) — chi phí đó lớn theo cỡ kho, không theo limit. Ngành priority 0
+// thì combo bắt đầu đúng lát cần thiết.
+const NEW_COMBO_PRIORITY_INDUSTRIES = new Set(['beauty_health', 'fashion', 'home_living', 'food_beverage', 'toys', 'plants']);
+
+function resolveSearchHint(q, query, sortOptions, mode) {
+    if (!q || typeof q !== 'object') return null;
+    if (query && (query.ad_archive_id !== undefined || hasBlockingOr(query))) return null;
+    // Query search thật luôn có $and (rep/tươi/rank); shape lạ ngoài route
+    // thì không hint.
+    if (query && !Array.isArray(query.$and)) return null;
+    // Mọi index resolver chọn đều có is_group_rep trong key. dedupe=0 (hoặc
+    // schema chưa có rep) làm field đó vắng trong query: index không còn
+    // cho sẵn thứ tự sort và list phải SORT cả lát (mock: plain dedupe=0
+    // k100.000/d100.000, VN dedupe=0 k25.382 so với planner k100). Không
+    // rep thì không hint, để planner như cũ.
+    const hasRep = !query || query.$and.some((c) => c && c.is_group_rep === true);
+    if (!hasRep && mode === 'list') return null;
+    const codes = normalizeCountryCodes(q.country);
+    if (codes.length > 1) return null;
+    const specific = codes.length === 1 && codes[0] !== 'other';
+    const other = codes.length === 1 && codes[0] === 'other';
+    // VN là nước cụ thể duy nhất có lát đủ lớn để quét theo limit/mật độ
+    // thắng FETCH cả lát; nước cụ thể còn lại đi lát compound (xem dưới).
+    // Đây là giả định phân phối, phải verify lại nếu 1 nước khác lớn lên
+    // cỡ VN hoặc VN co lại (REPORT 11/12, mục rủi ro production).
+    const vietnam = specific && codes[0] === 'vn';
+    if (query && specific && !query.countries_lower) return null;
+    if (query && other && query['filter_signals.is_other'] !== true) return null; // fallback $nin: không hint
+    const hasDomain = isNonEmptyParam(q.domain);
+    const industries = normalizeIndustryValues(q.industry);
+    const hasIndustry = industries.length > 0; // $in nhiều ngành vẫn bound được compound
+    const oneIndustry = industries.length === 1;
+    const spendTiers = normalizeSpendTiers(q.estimated_spend);
+    const hasSpend = spendTiers.length > 0;
+    const flags = queryFlagPresets(query, q);
+    const sortKeys = sortOptions ? Object.keys(sortOptions) : [];
+    const sortField = sortKeys[sortKeys.length - 1];
+    const isList = mode === 'list';
+    const needed = (Math.max(parseInt(q.page, 10) || 1, 1) - 1)
+        * Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100)
+        + Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100);
+    const hasDate = isNonEmptyParam(q.date_from) || isNonEmptyParam(q.date_to);
+    const hasActive = parseActiveParam(q.is_active) !== undefined;
+    // Count không rep và không lát lọc nào: index rep-first quét toàn kho.
+    if (!hasRep && !specific && !other && !flags.length && !hasIndustry && !hasSpend && !hasDomain) return null;
+
+    // Page: prefix dài (tên đầy đủ khi bấm fanpage) là lát nhỏ nhất. Prefix
+    // ngắn có thể khớp phần lớn kho và index page phải SORT cả prefix
+    // (mock: "Shop" k58.766/d41.957) nên chỉ hint page khi prefix >= 8 ký
+    // tự; ngắn hơn thì đi lát lọc còn lại, không có lát nào thì planner.
+    if (query && query.page_name_lower) {
+        if (String(q.page_name || '').trim().length >= 8) return PAGE_REP_INDEX;
+        if (!specific && !other && !flags.length && !hasIndustry && !hasSpend) return null;
+    }
+
+    // Cờ hiếm nhất thắng, kể cả kèm domain: lát (cờ, rep, rank, nước) của
+    // scale/weekly nhỏ hơn mọi lát nước/ngành và nhỏ hơn rất nhiều so với
+    // quét regex hậu tố trên index domain (mock: OTHER+scale+domain combo
+    // k1.089 so với domain k55.933). Thumbnail regex giữ nguyên.
+    if (flags.includes('weekly_winner')) return WINNER_COMBO_INDEX;
+    if (flags.includes('ready_to_scale')) return SCALE_COMBO_INDEX;
+    if (flags.includes('new_ads')) {
+        // Combo chỉ cho sẵn thứ tự khi sort ĐÚNG (preset_priority, rank,
+        // start_date -1). Sort tăng dần, product_first=0 (chỉ start_date)
+        // hay sort tay đều làm combo SORT cả lát new toàn cục (mock
+        // k5.025) nên các shape đó, như count, đi lát hẹp.
+        const rankDesc = isList && sortField === 'start_date'
+            && sortOptions.start_date === -1 && 'preset_priority' in sortOptions;
+        if (rankDesc && !hasDomain) {
+            if (specific) {
+                // Nước nhỏ + ngành/spend: lát compound bị chặn bởi cỡ
+                // (nước, ngành/tier) — cùng lát count đã phải FETCH — và
+                // không có worst-case quét combo toàn cục khi kết quả ít
+                // hơn limit/date/active làm rỗng (mock LA+new+HIGH combo
+                // k3.287/d237 so với compound k393/d216; LA+new+home
+                // k1.276 so với k387). VN + ngành priority 0 giữ combo
+                // (VN+new+home k249/d30 so với compound k1.668/d967);
+                // ngành ngoài priority 0 luôn compound (quét hết lát
+                // priority 0). Trang sâu (needed lớn) cũng về compound vì
+                // chi phí combo tăng theo skip/mật độ, compound cố định.
+                if (hasIndustry) {
+                    if (vietnam && oneIndustry && !hasSpend && !hasDate && !hasActive
+                        && needed <= 300 && NEW_COMBO_PRIORITY_INDUSTRIES.has(industries[0])) return NEW_AD_COMBO_INDEX;
+                    return COUNTRY_INDUSTRY_COMPOUND_INDEX;
+                }
+                if (hasSpend) {
+                    if (spendTiers.length >= 3) return NEW_AD_COMBO_INDEX; // gần như new đơn
+                    if (vietnam && needed <= 300 && !hasDate && !hasActive
+                        && !(spendTiers.length === 1 && spendTiers[0] === 'VERY HIGH')) return NEW_AD_COMBO_INDEX;
+                    // Tier lớn (LOW/MEDIUM) có lát nước+tier lớn hơn lát
+                    // new của nước; tier nhỏ đi compound spend.
+                    if (spendTiers.length === 1 && (spendTiers[0] === 'LOW' || spendTiers[0] === 'MEDIUM')) return COUNTRY_NEW_ADS_COUNT_INDEX;
+                    return COUNTRY_SPEND_TIER_COUNT_INDEX;
+                }
+                // New đơn: combo, trừ khi date/active có thể làm tập khớp
+                // rỗng/rất thưa (vd new+inactive) thì lát new của nước.
+                if (parseActiveParam(q.is_active) === false || (!vietnam && needed > 90)) return COUNTRY_NEW_ADS_COUNT_INDEX;
+                return NEW_AD_COMBO_INDEX;
+            }
+            // OTHER/không nước: không có compound; ngành priority 0 (và
+            // 'other', lát ngành toàn cục rất lớn) đi combo, ngành còn lại
+            // đi index ngành thay vì quét hết lát priority 0.
+            if (hasIndustry && (hasDate || hasActive || !(oneIndustry
+                && (NEW_COMBO_PRIORITY_INDUSTRIES.has(industries[0]) || industries[0] === 'other')))) {
+                return INDUSTRY_ALONE_COUNT_INDEX;
+            }
+            return NEW_AD_COMBO_INDEX;
+        }
+        if (specific) {
+            if (hasIndustry) return COUNTRY_INDUSTRY_COMPOUND_INDEX;
+            if (spendTiers.length === 1 && (spendTiers[0] === 'LOW' || spendTiers[0] === 'MEDIUM')) return COUNTRY_NEW_ADS_COUNT_INDEX;
+            return hasSpend ? COUNTRY_SPEND_TIER_COUNT_INDEX : COUNTRY_NEW_ADS_COUNT_INDEX;
+        }
+        if (other) {
+            if (hasIndustry) return INDUSTRY_ALONE_COUNT_INDEX;
+            if (!isList && spendTiers.length === 1 && (spendTiers[0] === 'HIGH' || spendTiers[0] === 'VERY HIGH')) return SPEND_TIER_COUNT_INDEX;
+            return hasSpend && !hasDomain ? OTHER_REP_INDEX : NEW_AD_COMBO_INDEX;
+        }
+        if (!isList && !hasIndustry && spendTiers.length === 1
+            && (spendTiers[0] === 'HIGH' || spendTiers[0] === 'VERY HIGH')) return SPEND_TIER_COUNT_INDEX;
+        return hasIndustry && !isList ? INDUSTRY_ALONE_COUNT_INDEX : NEW_AD_COMBO_INDEX;
+    }
+    // Preset tính trực tiếp (tuning param khác mặc định) / filter lạ: sort
+    // vẫn rankFirst nhưng query không có cờ. Không ngành/spend thì planner
+    // có index preset_priority/duration tốt hơn lát nước (mock LA computed
+    // new 30d: nước d1.418/SORT so với planner d919).
+    if (isList && sortOptions && 'preset_priority' in sortOptions && !hasIndustry && !hasSpend) return null;
+    if (isList && !specific && !other && oneIndustry && !hasSpend && !hasDomain && !hasDate && !hasActive
+        && needed <= 90 && sortField && MANUAL_SORT_INDEXES[sortField]
+        && NEW_COMBO_PRIORITY_INDUSTRIES.has(industries[0])) return MANUAL_SORT_INDEXES[sortField];
+    if (isList && !hasIndustry && !hasSpend && !hasDomain && sortField && sortField !== 'start_date') {
+        // Sort tay trên nước nhỏ kèm date/active hoặc trang sâu: mật độ
+        // khớp quá thấp, quét index sort đắt hơn FETCH+SORT lát nước
+        // (mock LA+date7 sort reach d6.458 so với lát d423; LA sort reach
+        // p10 d21.517 so với d1.418). Trang đầu không lọc thêm vẫn đi
+        // index sort: chi phí theo limit/mật độ, không theo cỡ nước.
+        if (specific && !vietnam && (hasDate || hasActive || needed > 90)) return COUNTRY_ALONE_COUNT_INDEX;
+        if (sortField === 'score') return specific ? 'idx_countries_lower_score' : 'score_analyzed_sort';
+        if (MANUAL_SORT_INDEXES[sortField]) return MANUAL_SORT_INDEXES[sortField];
+        return null; // sort lạ (analyzed_at/first_seen...): để planner
+    }
+    if (specific) return hasIndustry ? COUNTRY_INDUSTRY_COMPOUND_INDEX
+        : hasSpend ? COUNTRY_SPEND_TIER_COUNT_INDEX : COUNTRY_ALONE_COUNT_INDEX;
+    // OTHER lớn hơn lát 1 ngành toàn cục nên ngành vẫn đi index ngành
+    // (đo mock: FETCH 2.770 so với 6.820 của index OTHER); còn lại index OTHER,
+    // kể cả kèm domain (regex hậu tố quét ~nửa index domain: k55.933).
+    if (other) return hasIndustry ? INDUSTRY_ALONE_COUNT_INDEX : OTHER_REP_INDEX;
+    if (hasIndustry) return INDUSTRY_ALONE_COUNT_INDEX;
+    if (hasSpend) return SPEND_TIER_COUNT_INDEX;
+    // Domain đơn độc mới đi index domain; có bất kỳ lát lọc nào ở trên thì
+    // lát đó hẹp hơn quét regex hậu tố.
+    if (hasDomain) return DOMAIN_REP_INDEX;
+    return GROUP_REP_START_INDEX;
+}
+
 // Options cho countDocuments của /api/ads/search: luôn maxTimeMS 30s;
 // thêm hint idx_countries_rep_start chỉ khi đếm VN một mình,
 // hint idx_industry_rep_start chỉ khi đếm ngành một mình,
@@ -1916,17 +2144,9 @@ function isArchiveIdInCount(q, countQuery) {
 // làm thay đổi hành vi của các shape cũ.
 function resolveCountOptions(countQuery, q) {
     const opts = { maxTimeMS: COUNT_MAX_TIME_MS };
-    if (isArchiveIdInCount(q, countQuery)) opts.hint = 'ad_archive_id_unique';
-    else if (isIndustryAloneCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
-    else if (isCountryAloneCount(q, countQuery)) opts.hint = COUNTRY_ALONE_COUNT_INDEX;
-    else if (isOtherSpendCount(q, countQuery)) opts.hint = OTHER_SPEND_COUNT_INDEX;
-    else if (isOtherIndustryCount(q, countQuery)) opts.hint = INDUSTRY_ALONE_COUNT_INDEX;
-    else if (isCountryNewAdsCount(q, countQuery)) opts.hint = COUNTRY_NEW_ADS_COUNT_INDEX;
-    else if (isIndustrySpendCount(q, countQuery)) opts.hint = INDUSTRY_SPEND_COUNT_INDEX;
-    else if (isCountryIndustrySpendCount(q, countQuery)) opts.hint = COUNTRY_INDUSTRY_COMPOUND_INDEX;
-    else if (isCountryIndustryCount(q, countQuery)) opts.hint = COUNTRY_INDUSTRY_COUNT_INDEX;
-    else if (isVietnamSpendCount(q, countQuery)) opts.hint = COUNTRY_SPEND_TIER_COUNT_INDEX;
-    else if (isCountrySpendCount(q, countQuery)) opts.hint = COUNTRY_SPEND_COUNT_INDEX;
+    if (isArchiveIdInCount(q, countQuery)) { opts.hint = 'ad_archive_id_unique'; return opts; }
+    const hint = resolveSearchHint(q, countQuery, null, 'count');
+    if (hint) opts.hint = hint;
     return opts;
 }
 
@@ -1945,26 +2165,11 @@ function isCountTimeoutError(err) {
 // - không preset + 1 nước, không ngành: index nước.
 // Preset khác (winner/scale) và 'other' giữ nguyên không hint.
 // Hint lỗi -> chạy lại không hint 1 lần (cùng mẫu countSearchTotal).
-function resolveCandidateFindHint(q) {
-    if (!q || typeof q !== 'object') return null;
-    const codes = normalizeCountryCodes(q.country);
-    if (codes.length !== 1 || codes[0] === 'other') return null;
-    const presets = normalizePresetNames(q.filter);
-    if (presets.length === 1 && presets[0] === 'new_ads' && presetUsesFlag('new_ads', q)) {
-        return COUNTRY_NEW_ADS_COUNT_INDEX;
-    }
-    if (presets.length) return null;
-    // Combo 6 (text + 1 nước + spend, không ngành/preset).
-    // SỬA 09/12 (fix-search-hangs): hint cũ (#66) sang spend-first KHÔNG đủ —
-    // find ứng viên phải FETCH từng doc trong lát tier TOÀN CỤC để kiểm tra
-    // nước, lát HIGH/MEDIUM quá lớn nên kẹt 20s rồi rơi về đường cũ (vd
-    // "a"+VN+HIGH). Hint đúng là index compound (nước, spend):
-    // idx_country_spend_tier_rep_start — chỉ quét lát (nước, tier); FETCH
-    // lấy ad_archive_id chỉ trong lát đó. Chỉ khi có spend tier và không
-    // ngành — có ngành thì giữ hint ngành cũ (tập ngành nhỏ hơn tập nước).
-    if (!normalizeIndustryValues(q.industry).length && normalizeSpendTiers(q.estimated_spend).length) return COUNTRY_SPEND_TIER_COUNT_INDEX;
-    if (normalizeIndustryValues(q.industry).length === 1) return COUNTRY_INDUSTRY_COUNT_INDEX;
-    return COUNTRY_ALONE_COUNT_INDEX;
+function resolveCandidateFindHint(q, query) {
+    // Cùng resolver với count: tập ứng viên không sort nên lát hẹp/covered
+    // là đúng đường; trước đây 1 ngành bị khóa vào index ngành không nước
+    // và preset scale/weekly/OTHER không có hint nào.
+    return resolveSearchHint(q, query, null, 'count');
 }
 
 // Đếm tổng cho /api/ads/search (thay cho countDocuments trực tiếp ở
@@ -2317,10 +2522,15 @@ async function fillSimilarAds(col, tiers, page, limit, projection, sourceDupText
 // Asia/Saigon, UTC+7, không DST). Không thêm index trong PR này: query max
 // analyzed_at quét collection (index hiện có chỉ có {score:-1,
 // analyzed_at:-1}, analyzed_at không đứng đầu) nên lần tính đầu có thể mất
-// vài giây — mitigated bằng cache 10 phút; count first_seen dùng được
-// idx_crawler_first_seen {first_seen:-1}.
+// vài giây — mitigated bằng cache 10 phút + single-flight + maxTimeMS
+// (11/12). LƯU Ý: idx_crawler_first_seen là của raw fb_ads.ads, KHÔNG phải
+// analyzed_ads — count first_seen ở đây không có index phục vụ.
 const FRESHNESS_CACHE_TTL_MS = 10 * 60 * 1000;
 const FRESHNESS_COMPUTE_TIMEOUT_MS = 5000;
+// Nulls cũng được cache ngắn: trước đây nulls không cache + không chống
+// chạy trùng nên khi 2 query này chậm, MỖI lần mở trang search lại phóng
+// thêm 1 cặp scan nền không giới hạn thời gian.
+const FRESHNESS_NULL_TTL_MS = 60 * 1000;
 const SAIGON_OFFSET_MS = 7 * 3600 * 1000;
 
 // 00:00 hôm nay theo giờ Asia/Saigon (ms epoch). Dùng mẹo dịch UTC (+7h)
@@ -2339,12 +2549,16 @@ function freshnessTimeoutAfter(ms) {
 async function computeFreshness(adsCol, nowMs, timeoutMs) {
     try {
         const startOfToday = startOfTodaySaigonMs(nowMs);
+        const limitMs = typeof timeoutMs === 'number' ? timeoutMs : FRESHNESS_COMPUTE_TIMEOUT_MS;
+        // maxTimeMS để Mongo TỰ DỪNG query phía server: Promise.race ở JS
+        // chỉ bỏ chờ, không hủy operation (analyzed_at/first_seen không có
+        // index đứng đầu trên analyzed_ads nên scan có thể chạy rất lâu).
         const [latest, newToday] = await Promise.race([
             Promise.all([
-                adsCol.find({}, { projection: { analyzed_at: 1 } }).sort({ analyzed_at: -1 }).limit(1).toArray(),
-                adsCol.countDocuments({ first_seen: { $gte: startOfToday } }),
+                adsCol.find({}, { projection: { analyzed_at: 1 } }).sort({ analyzed_at: -1 }).limit(1).maxTimeMS(limitMs).toArray(),
+                adsCol.countDocuments({ first_seen: { $gte: startOfToday } }, { maxTimeMS: limitMs }),
             ]),
-            freshnessTimeoutAfter(typeof timeoutMs === 'number' ? timeoutMs : FRESHNESS_COMPUTE_TIMEOUT_MS),
+            freshnessTimeoutAfter(limitMs),
         ]);
         const lastDoc = Array.isArray(latest) && latest.length ? latest[0] : null;
         const lastUpdatedAt = lastDoc && typeof lastDoc.analyzed_at === 'number' ? lastDoc.analyzed_at : null;
@@ -2357,22 +2571,36 @@ async function computeFreshness(adsCol, nowMs, timeoutMs) {
 }
 
 // Cache in-memory TTL 10 phút cho /api/freshness (module-level; reset để test).
-const freshnessCache = { at: 0, value: null };
-function resetFreshnessCache() { freshnessCache.at = 0; freshnessCache.value = null; }
+const freshnessCache = { at: 0, value: null, nullAt: 0, inFlight: null };
+function resetFreshnessCache() { freshnessCache.at = 0; freshnessCache.value = null; freshnessCache.nullAt = 0; freshnessCache.inFlight = null; }
 async function getFreshness(adsCol, nowMs) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now();
     if (freshnessCache.value && now - freshnessCache.at < FRESHNESS_CACHE_TTL_MS) {
         return freshnessCache.value;
     }
-    const fresh = await computeFreshness(adsCol, now);
-    // Tính lỗi -> trả cache cũ nếu có, không thì nulls; không cache nulls
-    // để lần sau thử lại ngay (tránh kẹt 10 phút ở nulls).
-    if (fresh.last_updated_at === null && fresh.new_ads_today === null) {
-        return freshnessCache.value || fresh;
+    // Vừa tính ra nulls: chờ hết TTL ngắn mới thử lại, không phóng scan
+    // theo từng request. Còn cache cũ thì trả cache cũ.
+    if (freshnessCache.nullAt && now - freshnessCache.nullAt < FRESHNESS_NULL_TTL_MS) {
+        return freshnessCache.value || { last_updated_at: null, new_ads_today: null };
     }
-    freshnessCache.at = now;
-    freshnessCache.value = fresh;
-    return fresh;
+    // Single-flight: nhiều request đồng thời dùng chung 1 lượt tính.
+    if (freshnessCache.inFlight) return freshnessCache.inFlight;
+    freshnessCache.inFlight = (async () => {
+        try {
+            const fresh = await computeFreshness(adsCol, now);
+            if (fresh.last_updated_at === null && fresh.new_ads_today === null) {
+                freshnessCache.nullAt = now;
+                return freshnessCache.value || fresh;
+            }
+            freshnessCache.at = now;
+            freshnessCache.nullAt = 0;
+            freshnessCache.value = fresh;
+            return fresh;
+        } finally {
+            freshnessCache.inFlight = null;
+        }
+    })();
+    return freshnessCache.inFlight;
 }
 
 function initSearchServer(dbInstance) {
@@ -2636,7 +2864,7 @@ function initSearchServer(dbInstance) {
                 if (Object.keys(query.start_date).length === 0) delete query.start_date;
             }
 
-            const minScore = Number(min_score), maxScore = Number(max_score);
+            const minScore = numberParamOrNaN(min_score), maxScore = numberParamOrNaN(max_score);
             if (Number.isFinite(minScore) || Number.isFinite(maxScore)) {
                 query.score = {};
                 if (Number.isFinite(minScore)) query.score.$gte = minScore;
@@ -2654,7 +2882,7 @@ function initSearchServer(dbInstance) {
                 if (spendCond.$and) query.$and = [...(query.$and || []), ...spendCond.$and];
                 else Object.assign(query, spendCond);
             }
-            if (Number.isFinite(Number(min_trending_score))) query.trending_score = { $gte: Number(min_trending_score) };
+            if (Number.isFinite(numberParamOrNaN(min_trending_score))) query.trending_score = { $gte: numberParamOrNaN(min_trending_score) };
             if (funnel) {
                 const funnelValues = normalizeFunnelValues(funnel);
                 if (funnelValues.length) query.funnel = { $in: funnelValues };
@@ -2697,8 +2925,9 @@ function initSearchServer(dbInstance) {
             // làm preset trả rỗng như bản cũ khi analyzer chưa chạy lại).
             const sortInfo = resolveSearchSort(filter, q, { hasCreativeRank: schema.rank, hasPresetPriority: schema.priority });
             if (sortInfo.rankFirst) {
-                if ('preset_priority' in sortInfo.sortOptions) andConds.push({ preset_priority: { $exists: true } });
-                if ('creative_rank' in sortInfo.sortOptions) andConds.push({ creative_rank: { $exists: true } });
+                // Chỉ preset_priority: creative_rank đã bị bound $in [0,1]/[0,1,2]
+                // ở trên nên $exists của nó thừa (xem RANK_FIRST_EXISTS_FIELDS).
+                for (const f of RANK_FIRST_EXISTS_FIELDS) if (f in sortInfo.sortOptions) andConds.push({ [f]: { $exists: true } });
             }
             // Bug 4: sort scaling_score thuần (không preset) ép ảnh thật
             // như preset ready_to_scale — xem shouldForceThumbnailForScalingSort.
@@ -2715,7 +2944,7 @@ function initSearchServer(dbInstance) {
             if (usePresetFirstPath) {
                 let candidateIds = null;
                 try {
-                    const candHint = resolveCandidateFindHint(q);
+                    const candHint = resolveCandidateFindHint(q, query);
                     // Count-first gate (fix text-slow 09/12): đếm tập ứng viên
                     // trước khi fetch — đếm qua index (COUNT_SCAN, không FETCH)
                     // nên rẻ, trong khi fetch 150k doc để rồi vượt cap là phí
@@ -2872,14 +3101,20 @@ function initSearchServer(dbInstance) {
                         thumbnail_local: 1, is_active: 1, last_seen: 1, images: { $slice: 1 }, videos: { $slice: 1 }
                     })
                     .sort(sortOptions).skip(skip).limit(limit).maxTimeMS(SEARCH_FIND_MAX_TIME_MS);
-                if (useHint) cursor.hint('ad_archive_id_unique');
+                if (useHint) cursor.hint(useHint);
                 return cursor.toArray();
             };
             const findIds = query.ad_archive_id && Array.isArray(query.ad_archive_id.$in) ? query.ad_archive_id.$in : null;
+            // 11/12: list không-text cũng có hint (resolveSearchHint) thay vì
+            // phó mặc planner chạy thử ~61 index mỗi shape chưa có plan cache.
+            // Hint lỗi (index thiếu/đổi tên) -> chạy lại không hint 1 lần;
+            // timeout thì KHÔNG chạy lại (chạy lại không hint chỉ chậm gấp đôi).
+            const listHint = (findIds && findIds.length) ? 'ad_archive_id_unique'
+                : resolveSearchHint(q, query, sortOptions, 'list');
             let results;
-            if (findIds && findIds.length) {
+            if (listHint) {
                 try {
-                    results = await runFind(true);
+                    results = await runFind(listHint);
                 } catch (hintErr) {
                     if (isCountTimeoutError(hintErr)) throw hintErr;
                     console.warn('[Search API] find hint lỗi, fallback không hint:', hintErr.message);
@@ -3215,7 +3450,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
