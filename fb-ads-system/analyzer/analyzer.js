@@ -23,7 +23,7 @@ const CRAWLER_DB_NAME = 'fb_ads';          // Nguồn dữ liệu gốc từ cra
 const ANALYZER_DB_NAME = 'fb_ads_analyzer'; // Nơi lưu trữ dữ liệu đã phân tích
 
 const ELASTICSEARCH_URL = process.env.ELASTICSEARCH_URL || 'http://localhost:9200';
-const ELASTIC_INDEX = 'fb_ads_analyzer';
+const ELASTIC_INDEX = process.env.ELASTICSEARCH_INDEX || 'fb_ads_analyzer';
 
 
 // ===== UTILS =====
@@ -1466,6 +1466,7 @@ async function updateAdsCollection(col, analyzedAds) {
       const _rawArchiveId = ad.ad_archive_id || ad.ad_id || ad.id;
       const archiveId = _rawArchiveId ? String(_rawArchiveId) : null; // ép String (xem ghi chú ở pass 2)
       if (!archiveId) { skipped++; continue; } // thiếu ID thì bỏ qua (tránh gom nhầm khi upsert)
+      ad.analyzed_at = Date.now(); // 1 gia tri duy nhat cho Mongo + ES (sync chay ngay sau, sort/freshness khong lech)
       const { _id, ...rest } = ad; // _id của DB crawler không mang sang (tránh lỗi immutable _id)
       ops.push({
         updateOne: {
@@ -1474,7 +1475,7 @@ async function updateAdsCollection(col, analyzedAds) {
             $set: {
               ...rest,
               ad_archive_id: archiveId, // chuẩn hóa ID, giữ ad_archive_id trong document
-              analyzed_at: Date.now()
+              analyzed_at: ad.analyzed_at
             }
           },
           upsert: true
@@ -1536,7 +1537,189 @@ function hasBuySignal(ad) {
   return false;
 }
 
-// ===== ELASTICSEARCH SYNC =====
+// ===== ELASTICSEARCH SYNC (full-ES search, 11/12/2026) =====
+// Adapt TU Phase 0 (d1456b60) chi mapping + buildElasticDoc + export; KHONG
+// merge nguyen nhanh do (se hoi sinh Winning Products / revert is_other /
+// mat Indo, credit, repairGroupReps). Khac Phase 0 o diem quan trong nhat:
+// KHONG bia default cho field loc/sort. Mongo phan biet missing voi 0/''
+// /false (vd is_group_rep missing bi {is_group_rep:true} loai, preset_priority
+// missing bi $exists loai, score missing khong khop range), nen doc ES chi
+// ghi field khi dung kieu; missing/null/sai kieu thi BO field khoi doc.
+// Field phu tinh luc index (deu tuong duong semantics Mongo cua searchApi):
+// - has_real_thumbnail: dung REAL_THUMBNAIL_COND cua searchApi (thumbnail_r2
+//   la chuoi khac rong VA khong chua ".mp4" o BAT KY dau, khong phan biet hoa
+//   thuong). LUU Y khac hasRealThumbnail() o tren (chi .jpg cuoi chuoi, dung
+//   chon dai dien nhom/co preset) — hai khai niem khac nhau, dung tron.
+// - level_lower: level.toLowerCase() de wildcard substring khong phan biet
+//   hoa thuong nhu regex /i cua Mongo.
+// - domain_suffixes: moi hau to sau dau cham cua domain_lower
+//   ("a.b.vn" -> ["b.vn","vn"]); term domain_suffixes=d tuong duong regex
+//   \.d$ (subdomain), khong can leading wildcard.
+// - es_schema_version=2: dau hieu doc da sync bang code nay; searchApi dung
+//   lam readiness (mapping co field nhung chua FULL thi chua duoc bat co).
+const ELASTIC_SCHEMA_VERSION = 2;
+
+function searchThumbnailOk(ad) {
+  const t = ad && ad.thumbnail_r2;
+  return typeof t === 'string' && t !== '' && !/\.mp4/i.test(t);
+}
+function domainSuffixesOf(domainLower) {
+  if (typeof domainLower !== 'string' || !domainLower.includes('.')) return null;
+  const out = [];
+  let rest = domainLower;
+  while (rest.includes('.')) {
+    rest = rest.slice(rest.indexOf('.') + 1);
+    if (rest) out.push(rest);
+  }
+  return out.length ? out : null;
+}
+
+function buildElasticDoc(ad) {
+  const doc = {
+    ad_archive_id: String(ad.ad_archive_id || ad.ad_id || ad.id),
+    es_schema_version: ELASTIC_SCHEMA_VERSION,
+    has_real_thumbnail: searchThumbnailOk(ad),
+  };
+  const putString = (k) => { if (typeof ad[k] === 'string') doc[k] = ad[k]; };
+  const putNumber = (k) => { if (typeof ad[k] === 'number' && Number.isFinite(ad[k])) doc[k] = ad[k]; };
+  const putBool = (k) => { if (typeof ad[k] === 'boolean') doc[k] = ad[k]; };
+  // Text (copy_to full_text_search) + field hien thi cu van sync nhu truoc.
+  for (const k of ['ad_library_url', 'text', 'headline', 'description', 'page_name',
+    'domain', 'level', 'estimated_spend', 'estimated_spend_source', 'funnel',
+    'industry', 'scaling_level', 'page_name_lower', 'domain_lower',
+    'creative_kind', 'duplicate_group_key']) putString(k);
+  for (const k of ['start_date', 'score', 'estimated_spend_usd',
+    'estimated_spend_min_usd', 'estimated_spend_max_usd', 'estimated_reach',
+    'estimated_reach_min', 'estimated_reach_max', 'duplicates_count',
+    'duplicate_group_size', 'preset_priority', 'duration_days',
+    'scaling_score', 'trending_score', 'last_seen', 'first_seen',
+    'analyzed_at', 'creative_rank', 'seen_count']) putNumber(k);
+  for (const k of ['is_group_rep', 'estimated_spend_capped', 'country_inferred', 'is_active']) putBool(k);
+  if (Array.isArray(ad.countries_lower)) {
+    doc.countries_lower = ad.countries_lower.filter((v) => typeof v === 'string');
+  }
+  if (typeof ad.level === 'string') doc.level_lower = ad.level.toLowerCase();
+  const suffixes = domainSuffixesOf(ad.domain_lower);
+  if (suffixes) doc.domain_suffixes = suffixes;
+  if (ad.filter_signals && typeof ad.filter_signals === 'object') {
+    const signals = {};
+    for (const k of ['is_new_ad', 'is_ready_to_scale', 'is_weekly_winner', 'is_other',
+      'is_gambling', 'is_spam', 'is_recently_seen', 'is_credit', 'is_service']) {
+      if (typeof ad.filter_signals[k] === 'boolean') signals[k] = ad.filter_signals[k];
+    }
+    if (Object.keys(signals).length) doc.filter_signals = signals;
+  }
+  return doc;
+}
+
+// Mapping day du field loc/sort/text/freshness cua searchApi. last_seen/
+// first_seen/analyzed_at la SO ms (long), chi start_date la date epoch_second
+// nhu index cu. Khong index normalized_text/link/thumbnail_r2/image_keys...:
+// khong endpoint ES nao loc chung (similar/detail van Mongo), index them chi
+// phinh dia + heap 1GB. vietnamese_analyzer giu nguyen.
+const ELASTIC_INDEX_MAPPINGS = {
+  properties: {
+    ad_archive_id: { type: 'keyword' },
+    text: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
+    headline: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
+    description: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
+    page_name: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
+    domain: { type: 'keyword' },
+    score: { type: 'double' },
+    level: { type: 'keyword' },
+    level_lower: { type: 'keyword' },
+    estimated_spend_usd: { type: 'double' },
+    estimated_spend_min_usd: { type: 'double' },
+    estimated_spend_max_usd: { type: 'double' },
+    estimated_reach: { type: 'long' },
+    estimated_reach_min: { type: 'long' },
+    estimated_reach_max: { type: 'long' },
+    estimated_spend: { type: 'keyword' },
+    estimated_spend_source: { type: 'keyword' },
+    estimated_spend_capped: { type: 'boolean' },
+    duplicates_count: { type: 'long' },
+    duplicate_group_size: { type: 'long' },
+    duplicate_group_key: { type: 'keyword' },
+    is_group_rep: { type: 'boolean' },
+    preset_priority: { type: 'long' },
+    duration_days: { type: 'double' },
+    scaling_score: { type: 'double' },
+    trending_score: { type: 'double' },
+    ad_library_url: { type: 'keyword' },
+    funnel: { type: 'keyword' },
+    scaling_level: { type: 'keyword' },
+    industry: { type: 'keyword' },
+    country_inferred: { type: 'boolean' },
+    countries_lower: { type: 'keyword' },
+    page_name_lower: { type: 'keyword' },
+    domain_lower: { type: 'keyword' },
+    domain_suffixes: { type: 'keyword' },
+    last_seen: { type: 'long' },
+    first_seen: { type: 'long' },
+    analyzed_at: { type: 'long' },
+    creative_rank: { type: 'long' },
+    creative_kind: { type: 'keyword' },
+    is_active: { type: 'boolean' },
+    seen_count: { type: 'long' },
+    has_real_thumbnail: { type: 'boolean' },
+    es_schema_version: { type: 'long' },
+    start_date: { type: 'date', format: 'epoch_second' },
+    full_text_search: { type: 'text', analyzer: 'vietnamese_analyzer' },
+    filter_signals: {
+      properties: {
+        is_new_ad: { type: 'boolean' },
+        is_ready_to_scale: { type: 'boolean' },
+        is_weekly_winner: { type: 'boolean' },
+        is_other: { type: 'boolean' },
+        is_gambling: { type: 'boolean' },
+        is_spam: { type: 'boolean' },
+        is_recently_seen: { type: 'boolean' },
+        is_credit: { type: 'boolean' },
+        is_service: { type: 'boolean' },
+      },
+    },
+  },
+};
+
+// Ke hoach cap nhat index CU (thuan, test duoc): chi THEM field thieu bang
+// PUT _mapping, khong doi kieu field da co. Ngoai le tuong thich da biet:
+// industry/estimated_spend_source tren index live nhieu kha nang la dynamic
+// text + .keyword (sync cu ghi ma mapping khong khai) — industry dung
+// industry.keyword luc query (searchApi tu do), estimated_spend_source
+// khong bi loc. Moi xung dot kieu khac = conflicts, caller phai dung ro
+// rang thay vi sync vao mapping sai roi search rong am tham.
+function planElasticMappingUpdate(existingProps) {
+  const existing = existingProps || {};
+  const wanted = ELASTIC_INDEX_MAPPINGS.properties;
+  const propertiesToAdd = {};
+  const conflicts = [];
+  let industryField = 'industry';
+  for (const [name, spec] of Object.entries(wanted)) {
+    const cur = existing[name];
+    if (!cur) { propertiesToAdd[name] = spec; continue; }
+    if (name === 'filter_signals') {
+      const curSub = cur.properties || {};
+      const addSub = {};
+      for (const [sub, subSpec] of Object.entries(spec.properties)) {
+        if (!curSub[sub]) addSub[sub] = subSpec;
+        else if (curSub[sub].type !== subSpec.type) conflicts.push(`filter_signals.${sub}: live=${curSub[sub].type} can=${subSpec.type}`);
+      }
+      if (Object.keys(addSub).length) propertiesToAdd.filter_signals = { properties: addSub };
+      continue;
+    }
+    if (cur.type === spec.type) continue;
+    if ((name === 'industry' || name === 'estimated_spend_source')
+      && cur.type === 'text' && cur.fields && cur.fields.keyword && cur.fields.keyword.type === 'keyword') {
+      if (name === 'industry') industryField = 'industry.keyword';
+      continue;
+    }
+    conflicts.push(`${name}: live=${cur.type} can=${spec.type}`);
+  }
+  if (existing.industry && existing.industry.type === 'text'
+    && existing.industry.fields && existing.industry.fields.keyword) industryField = 'industry.keyword';
+  return { propertiesToAdd, conflicts, industryField };
+}
+
 async function syncToElasticsearch(esClient, analyzedAds) {
   if (!analyzedAds || analyzedAds.length === 0) return;
 
@@ -1545,38 +1728,7 @@ async function syncToElasticsearch(esClient, analyzedAds) {
   for (let s = 0; s < analyzedAds.length; s += 1000) {
     const docs = analyzedAds.slice(s, s + 1000)
       .filter(ad => ad.ad_archive_id || ad.ad_id || ad.id)
-      .map(ad => ({
-      ad_archive_id: String(ad.ad_archive_id || ad.ad_id || ad.id),
-      ad_library_url: ad.ad_library_url || '',
-      text: ad.text || '',
-      headline: ad.headline || '',
-      description: ad.description || '',
-      page_name: ad.page_name || '',
-      domain: ad.domain || '',
-      start_date: ad.start_date,
-      score: ad.score ?? 0,
-      level: ad.level || '',
-      estimated_spend_usd: ad.estimated_spend_usd || 0,
-      estimated_spend_min_usd: ad.estimated_spend_min_usd || 0,
-      estimated_spend_max_usd: ad.estimated_spend_max_usd || 0,
-      estimated_reach: ad.estimated_reach || 0,
-      estimated_reach_min: ad.estimated_reach_min || 0,
-      estimated_reach_max: ad.estimated_reach_max || 0,
-      estimated_spend: ad.estimated_spend || '',
-      estimated_spend_source: ad.estimated_spend_source || 'model',
-      estimated_spend_capped: ad.estimated_spend_capped === true,
-      duplicates_count: ad.duplicates_count || 1,
-      duplicate_group_size: ad.duplicate_group_size || 1,
-      is_group_rep: ad.is_group_rep !== false,
-      preset_priority: ad.preset_priority ?? 1,
-      duration_days: ad.duration_days || 0,
-      scaling_score: ad.scaling_score || 0,
-      trending_score: ad.trending_score || 0,
-      funnel: ad.funnel || '',
-      industry: ad.industry || 'other',
-      country_inferred: ad.country_inferred === true,
-      scaling_level: ad.scaling_level || '',
-    }));
+      .map(buildElasticDoc);
     if (!docs.length) continue;
     const operations = docs.flatMap(ad => [
       { index: { _index: ELASTIC_INDEX, _id: ad.ad_archive_id } },
@@ -1630,6 +1782,7 @@ async function repairGroupReps(analyzedAdsCol, esClient) {
     return { groupsFixed: 0, adsDemoted: 0 };
   }
   const demotedIds = [];
+  const esRepUpdates = []; // rep + size cua MOI thanh vien nhom da sua (ES la duong search, khong chi ha co)
   for (const { _id: key } of brokenKeys) {
     if (key == null) continue;
     try {
@@ -1663,18 +1816,24 @@ async function repairGroupReps(analyzedAdsCol, esClient) {
       groupsFixed += 1;
       adsDemoted += demotedHere.length;
       for (const m of demotedHere) demotedIds.push(String(m.ad_archive_id));
+      for (const m of members) {
+        if (m.ad_archive_id == null) continue;
+        esRepUpdates.push({ id: String(m.ad_archive_id), is_group_rep: String(m.ad_archive_id) === rep.id, duplicate_group_size: size });
+      }
     } catch (err) {
       console.warn(`⚠️ [Repair Reps] Bỏ qua nhóm ${key}:`, err?.message || err);
     }
   }
-  // Đồng bộ ES best-effort: chỉ hạ cờ các ad vừa bị hạ (ES không phải
-  // nguồn thật; lỗi ở đây không được làm hỏng FULL).
-  if (demotedIds.length > 0 && esClient && typeof esClient.bulk === 'function') {
+  // Dong bo ES best-effort: is_group_rep + duplicate_group_size cua MOI
+  // thanh vien (ke ca dai dien duoc thang cap) — ES gio loc dedupe truc tiep
+  // nen chi ha co nhu cu se de rep/size lech Mongo. Loi ES khong hong FULL;
+  // FULL sau sync lai toan bo.
+  if (esRepUpdates.length > 0 && esClient && typeof esClient.bulk === 'function') {
     try {
-      for (let s = 0; s < demotedIds.length; s += 1000) {
-        const operations = demotedIds.slice(s, s + 1000).flatMap(id => [
-          { update: { _index: ELASTIC_INDEX, _id: String(id) } },
-          { doc: { is_group_rep: false } }
+      for (let s = 0; s < esRepUpdates.length; s += 1000) {
+        const operations = esRepUpdates.slice(s, s + 1000).flatMap(u => [
+          { update: { _index: ELASTIC_INDEX, _id: u.id } },
+          { doc: { is_group_rep: u.is_group_rep, duplicate_group_size: u.duplicate_group_size } }
         ]);
         const response = await esClient.bulk({ refresh: false, operations });
         if (response && response.errors) {
@@ -1692,7 +1851,27 @@ async function repairGroupReps(analyzedAdsCol, esClient) {
 
 async function ensureIndexExists(esClient) {
   const exists = await esClient.indices.exists({ index: ELASTIC_INDEX });
-  if (exists) return false;
+  if (exists) {
+    // Index cu: PUT them field thieu (khong downtime, khong doi kieu field
+    // da co). Xung dot kieu khong tuong thich thi DUNG ro rang truoc FULL —
+    // sync 3,5h vao mapping sai roi search rong am tham la te nhat. Cach xu
+    // ly khi dung: xem IMPLEMENTATION.md (kiem tra GET _mapping, phuong an
+    // xoa index + FULL lai chi khi Bryan chot).
+    const mapping = await esClient.indices.getMapping({ index: ELASTIC_INDEX });
+    const first = Object.values(mapping || {})[0];
+    const props = first?.mappings?.properties || mapping?.mappings?.properties || {};
+    const plan = planElasticMappingUpdate(props);
+    if (plan.conflicts.length) {
+      throw new Error('[Elasticsearch] Mapping live xung dot kieu, khong sync: ' + plan.conflicts.join('; '));
+    }
+    const names = Object.keys(plan.propertiesToAdd);
+    if (names.length) {
+      await esClient.indices.putMapping({ index: ELASTIC_INDEX, properties: plan.propertiesToAdd });
+      console.log('[Elasticsearch] Da them field mapping moi:', names.join(', '));
+    }
+    console.log('[Elasticsearch] industry query field:', plan.industryField);
+    return false;
+  }
 
   await esClient.indices.create({
     index: ELASTIC_INDEX,
@@ -1707,37 +1886,7 @@ async function ensureIndexExists(esClient) {
         }
       }
     },
-    mappings: {
-      properties: {
-        ad_archive_id: { type: 'keyword' },
-        text: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-        headline: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-        description: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-        page_name: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-        domain: { type: 'keyword' },
-        score: { type: 'double' },
-        level: { type: 'keyword' },
-        estimated_spend_usd: { type: 'double' },
-        estimated_spend_min_usd: { type: 'double' },
-        estimated_spend_max_usd: { type: 'double' },
-        estimated_reach: { type: 'long' },
-        estimated_reach_min: { type: 'long' },
-        estimated_reach_max: { type: 'long' },
-        estimated_spend: { type: 'keyword' },
-        duplicates_count: { type: 'long' },
-        duplicate_group_size: { type: 'long' },
-        is_group_rep: { type: 'boolean' },
-        preset_priority: { type: 'long' },
-        duration_days: { type: 'double' },
-        scaling_score: { type: 'double' },
-        trending_score: { type: 'double' },
-        ad_library_url: { type: 'keyword' },
-        funnel: { type: 'keyword' },
-        scaling_level: { type: 'keyword' },
-        start_date: { type: 'date', format: 'epoch_second' },
-        full_text_search: { type: 'text', analyzer: 'vietnamese_analyzer' }
-      }
-    }
+    mappings: ELASTIC_INDEX_MAPPINGS
   });
   return true;
 }
@@ -1948,11 +2097,13 @@ async function main() {
   }
 }
 
-main().then(() => process.exit(0)).catch((err) => {
-  console.error('❌ [Analyzer] Lỗi không xử lý được:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().then(() => process.exit(0)).catch((err) => {
+    console.error('❌ [Analyzer] Lỗi không xử lý được:', err);
+    process.exit(1);
+  });
+}
 
 
-// Export để test (không đổi hành vi chạy standalone: main() đã chạy ở trên).
-module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, repairGroupReps, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
+// Export de test: require() KHONG chay main nua (require.main guard o tren); chay truc tiep node analyzer.js thi nhu cu.
+module.exports = { buildElasticDoc, ELASTIC_INDEX_MAPPINGS, ELASTIC_SCHEMA_VERSION, planElasticMappingUpdate, searchThumbnailOk, domainSuffixesOf, syncToElasticsearch, ensureIndexExists, classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, repairGroupReps, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
