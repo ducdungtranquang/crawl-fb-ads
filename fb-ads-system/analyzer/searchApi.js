@@ -622,7 +622,7 @@ function buildCountryCondition(countryParam, schema) {
 // Điều kiện level: DB lưu kèm prefix emoji ('🏆 LEGEND', '🔥 WINNER',
 // '⚡ POTENTIAL', 'REGULAR'). Chấp nhận mã, tên có/không emoji, và nhãn
 // tiếng Việt. Regex $in khớp chuỗi con nên 'LEGEND' bắt được '🏆 LEGEND'.
-function buildLevelCondition(levelParam) {
+function normalizeLevelWords(levelParam) {
     const LEVEL_MAP = {
         legend: 'LEGEND', 'huyen thoai': 'LEGEND',
         winner: 'WINNER', 'nguoi thang': 'WINNER', 'chien thang': 'WINNER',
@@ -636,7 +636,10 @@ function buildLevelCondition(levelParam) {
         const key = normKey(t.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ''));
         words.push(LEVEL_MAP[key] || LEVEL_MAP[String(raw).trim().toLowerCase()] || t);
     }
-    const uniq = [...new Set(words)].filter(Boolean);
+    return [...new Set(words)].filter(Boolean);
+}
+function buildLevelCondition(levelParam) {
+    const uniq = normalizeLevelWords(levelParam);
     if (!uniq.length) return null;
     return { level: { $in: uniq.map(w => new RegExp(escapeRegExp(w), 'i')) } };
 }
@@ -881,7 +884,12 @@ async function refreshEsDedupeProbe(esClient) {
     if (esDedupeProbeInFlight) return esDedupeProbeInFlight;
     esDedupeProbeInFlight = (async () => {
         try {
-            const mapping = await esClient.indices.getMapping({ index: 'fb_ads_analyzer' });
+            // maxRetries 0 + timeout tuong minh (nhu probe full-ES): mac dinh
+            // client retry co backoff lam request dau khi ES down mat them
+            // ~7-9s chi de roi vao fallback Mongo von da co san o catch duoi
+            // (do test 100k 11/12). ES song thi getMapping tra nhu cu.
+            const mapping = await esClient.indices.getMapping({ index: process.env.ELASTICSEARCH_INDEX || 'fb_ads_analyzer' },
+                { requestTimeout: esSearchTimeoutMs(), maxRetries: 0 });
             const first = Object.values(mapping || {})[0];
             const props = first?.mappings?.properties || mapping?.mappings?.properties || {};
             const available = Boolean(props.is_group_rep);
@@ -1012,13 +1020,15 @@ async function searchTextWithinCandidates(esClient, index, keyword, candidateIds
         chunks.push(candidateIds.slice(i, i + PRESET_KEYWORD_ES_CHUNK));
     }
     const runPass = async (query) => {
+        // maxRetries 0 (giu requestTimeout mac dinh khi ES song): ES down
+        // thi loi ngay de caller fallback, khong treo backoff retry.
         const responses = await Promise.all(chunks.map((chunk) => esClient.search({
             index,
             _source: ['ad_archive_id'],
             size: chunk.length,
             track_total_hits: true,
             query: withIdsFilter(query, chunk),
-        })));
+        }, { maxRetries: 0 })));
         const allHits = [];
         let total = 0;
         for (const resp of responses) {
@@ -2603,9 +2613,464 @@ async function getFreshness(adsCol, nowMs) {
     return freshnessCache.inFlight;
 }
 
+// ===== FULL-ES SEARCH (11/12/2026, sau co ES_FULL_SEARCH) =====
+// ES loc + dem exact + sort + phan trang trong 1 query (text: toi da 3 luot
+// phrase -> strict -> non-strict nhu cu, moi luot da gom MOI filter); Mongo
+// chi fetch doc hien thi theo ID (point lookup) va giu thu tu ES. Duong Mongo
+// cu o lai nguyen ven lam fallback/rollback: co tat, ES chua san sang
+// (mapping thieu / doc chua FULL lai), ES loi/timeout, text 0 hit o ca 3
+// luot (de regex substring Mongo cu con co hoi khop), phan trang sau vuot
+// max_result_window, hoac schema Mongo thieu field lower ma query can no.
+// Co mac dinh TAT: chi bat ES_FULL_SEARCH=1 SAU khi analyzer ban nay da FULL
+// xong (xem IMPLEMENTATION.md). ES_SEARCH_DEBUG=1 them header
+// X-Search-Engine + log co cau truc de test chung minh duong ES that; mac
+// dinh khong doi response shape, khong log moi request.
+// scaling_level: van BI BO QUA co chu dich nhu handler Mongo (26/11), khong
+// hoi sinh o duong ES.
+const ELASTIC_SCHEMA_VERSION = 2;
+const ES_REQUIRED_FIELDS = ['ad_archive_id', 'full_text_search', 'text', 'page_name',
+    'countries_lower', 'page_name_lower', 'domain_lower', 'domain_suffixes', 'level_lower',
+    'last_seen', 'first_seen', 'analyzed_at', 'creative_rank', 'is_group_rep',
+    'preset_priority', 'has_real_thumbnail', 'es_schema_version', 'filter_signals',
+    'estimated_spend', 'estimated_spend_usd', 'estimated_spend_min_usd',
+    'estimated_spend_max_usd', 'estimated_reach', 'funnel', 'score', 'trending_score',
+    'scaling_score', 'duration_days', 'duplicates_count', 'seen_count', 'start_date', 'is_active'];
+const SEARCH_PROJECTION = {
+    ad_archive_id: 1, ad_library_url: 1, page_name: 1, page_like_count: 1, text: 1, link: 1, domain: 1,
+    start_date: 1, seen_count: 1, score: 1, level: 1, trending_score: 1, scaling_score: 1,
+    estimated_spend_usd: 1, estimated_spend_min_usd: 1, estimated_spend_max_usd: 1,
+    estimated_spend: 1, estimated_spend_source: 1, estimated_spend_capped: 1, country_inferred: 1, estimated_reach: 1, estimated_reach_min: 1, estimated_reach_max: 1,
+    duplicates_count: 1, duration_days: 1, cpm_used: 1, spend_diversify: 1, spend_lang_mult: 1, ad_language: 1, filter_signals: 1, industry: 1, creative_kind: 1, creative_rank: 1, thumbnail_r2: 1, duplicate_group_key: 1, duplicate_group_size: 1, is_group_rep: 1, preset_priority: 1,
+    scaling_level: 1, funnel: 1, analyzed_at: 1,
+    thumbnail_local: 1, is_active: 1, last_seen: 1, images: { $slice: 1 }, videos: { $slice: 1 }
+};
+function esFullSearchEnabled() {
+    return ['1', 'true', 'yes', 'on'].includes(String(process.env.ES_FULL_SEARCH || '').trim().toLowerCase());
+}
+function esSearchDebugEnabled() {
+    return ['1', 'true', 'yes', 'on'].includes(String(process.env.ES_SEARCH_DEBUG || '').trim().toLowerCase());
+}
+function esSearchTimeoutMs() {
+    const n = Number(process.env.ES_SEARCH_TIMEOUT_MS);
+    return Number.isFinite(n) && n > 0 ? n : 10000;
+}
+function esMaxResultWindow() {
+    const n = Number(process.env.ES_MAX_RESULT_WINDOW);
+    return Number.isFinite(n) && n > 0 ? n : 10000; // mac dinh ES; KHONG tu nang (RAM heap 1GB)
+}
+function escapeWildcard(s) {
+    return String(s).replace(/[\\*?]/g, '\\$&');
+}
+function esRange(field, bounds, extra) {
+    const r = { ...(extra || {}) };
+    for (const [k, v] of Object.entries(bounds)) if (v !== undefined && v !== null) r[k] = v;
+    return Object.keys(r).some((k) => ['gte', 'lte', 'gt', 'lt'].includes(k)) ? { range: { [field]: r } } : null;
+}
+
+// Preset sang ES: dich 1-1 buildPresetConditions (co khi presetUsesFlag +
+// schema.flags, khong thi tinh truc tiep; anh that = has_real_thumbnail da
+// tinh luc index dung REAL_THUMBNAIL_COND). now truyen vao de test xac dinh.
+function buildEsPresetConditions(presets, q, opts) {
+    const useFlags = !opts || opts.useFlags !== false;
+    const now = (opts && opts.now) || Date.now();
+    const conds = [];
+    const thumb = { term: { has_real_thumbnail: true } };
+    for (const p of normalizePresetNames(presets)) {
+        if (p === 'new_ads' || p === 'new') {
+            if (useFlags && presetUsesFlag(p, q)) conds.push({ term: { 'filter_signals.is_new_ad': true } });
+            else conds.push({ range: { duration_days: { lte: numParam(q.new_max_days, FILTER_DEFAULTS.new_max_days) } } });
+        } else if (p === 'ready_to_scale' || p === 'scale') {
+            if (useFlags && presetUsesFlag(p, q)) {
+                conds.push({ term: { 'filter_signals.is_ready_to_scale': true } }, thumb);
+            } else {
+                conds.push(
+                    { range: { duration_days: { gte: numParam(q.scale_min_days, FILTER_DEFAULTS.scale_min_days), lte: numParam(q.scale_max_days, FILTER_DEFAULTS.scale_max_days) } } },
+                    { range: { duplicates_count: { gte: numParam(q.scale_min_duplicates, FILTER_DEFAULTS.scale_min_duplicates) } } });
+                const minScaling = numParam(q.scale_min_scaling_score, FILTER_DEFAULTS.scale_min_scaling_score);
+                if (minScaling > 0) conds.push({ range: { scaling_score: { gte: minScaling } } });
+                conds.push(thumb);
+            }
+        } else if (p === 'weekly_winner' || p === 'winner') {
+            if (useFlags && presetUsesFlag(p, q)) {
+                conds.push({ term: { 'filter_signals.is_weekly_winner': true } }, thumb);
+            } else {
+                const duration = { gte: numParam(q.winner_min_days, FILTER_DEFAULTS.winner_min_days) };
+                const maxDays = numParam(q.winner_max_days, FILTER_DEFAULTS.winner_max_days);
+                if (maxDays > 0) duration.lte = maxDays;
+                conds.push(
+                    { range: { duration_days: duration } },
+                    { range: { duplicates_count: { gte: numParam(q.winner_min_duplicates, FILTER_DEFAULTS.winner_min_duplicates) } } },
+                    { bool: { should: [
+                        { range: { score: { gte: numParam(q.winner_min_score, FILTER_DEFAULTS.winner_min_score) } } },
+                        { range: { trending_score: { gte: numParam(q.winner_min_trending, FILTER_DEFAULTS.winner_min_trending) } } },
+                    ], minimum_should_match: 1 } });
+                const maxSeenAge = numParam(q.winner_max_seen_age_days, FILTER_DEFAULTS.winner_max_seen_age_days);
+                if (maxSeenAge > 0) {
+                    conds.push({ bool: { should: [
+                        { range: { last_seen: { gte: now - maxSeenAge * 24 * 3600 * 1000 } } },
+                        { term: { 'filter_signals.is_recently_seen': true } },
+                        { term: { is_active: true } },
+                    ], minimum_should_match: 1 } });
+                }
+                conds.push(thumb);
+            }
+        }
+        // preset la: khong dieu kien (nhu Mongo), nhung van kich rank-first sort
+        // va chan scaling-thumb gate qua presetList o buildEsSearchFilters.
+    }
+    return conds;
+}
+
+function buildEsCountryCondition(countryParam, schema) {
+    const codes = normalizeCountryCodes(countryParam);
+    if (!codes.length) return null;
+    if (codes.includes('other')) {
+        // must_not terms khop ca missing/rong nhu $nin Mongo.
+        const otherCond = (schema && schema.otherFlag)
+            ? { term: { 'filter_signals.is_other': true } }
+            : { bool: { must_not: [{ terms: { countries_lower: SPECIFIC_COUNTRY_CODES.flatMap(countryMatchValues) } }] } };
+        const rest = codes.filter((c) => c !== 'other');
+        if (!rest.length) return otherCond;
+        return { bool: { should: [otherCond, { terms: { countries_lower: rest.flatMap(countryMatchValues) } }], minimum_should_match: 1 } };
+    }
+    return { terms: { countries_lower: codes.flatMap(countryMatchValues) } };
+}
+
+// Moi filter khong-text cua /api/ads/search. Tra {unsupported} khi schema
+// Mongo chua co field lower ma query dung page_name/domain (duong Mongo cu
+// dung regex tren field goc; ES khong co ban lower dang tin thi khong doan).
+function buildEsSearchFilters(q, schema, opts) {
+    const now = (opts && opts.now) || Date.now();
+    const industryField = (opts && opts.industryField) || 'industry';
+    const filters = [];
+    const push = (c) => { if (c) filters.push(c); };
+    if ((q.page_name || q.domain) && !(schema && schema.lower)) {
+        return { unsupported: 'schema-lower-missing' };
+    }
+    if (q.country) push(buildEsCountryCondition(q.country, schema));
+    if (q.page_name) push({ prefix: { page_name_lower: String(q.page_name).trim().toLowerCase() } });
+    if (q.domain) {
+        const d = normalizeDomainInput(q.domain);
+        if (d) push({ bool: { should: [
+            { prefix: { domain_lower: d } },
+            { term: { domain_suffixes: d } }, // = regex \.d$ (subdomain), khong leading wildcard
+        ], minimum_should_match: 1 } });
+    }
+    if (q.is_active !== undefined) {
+        const activeBool = parseActiveParam(q.is_active);
+        if (activeBool === true) push({ range: { last_seen: { gte: now - ACTIVE_WINDOW_MS } } });
+        else if (activeBool === false) push({ range: { last_seen: { lt: now - ACTIVE_WINDOW_MS } } });
+    }
+    if (q.date_from || q.date_to) {
+        // format epoch_second tuong minh: so tran trong range date co the bi
+        // hieu la epoch_millis tuy mapping, khong de may rui.
+        push(esRange('start_date', { gte: parseDateParam(q.date_from), lte: parseDateParam(q.date_to) }, { format: 'epoch_second' }));
+    }
+    const minScore = numberParamOrNaN(q.min_score), maxScore = numberParamOrNaN(q.max_score);
+    push(esRange('score', { gte: Number.isFinite(minScore) ? minScore : null, lte: Number.isFinite(maxScore) ? maxScore : null }));
+    if (q.level) {
+        const words = normalizeLevelWords(q.level);
+        if (words.length) push({ bool: { should: words.map((w) => ({
+            wildcard: { level_lower: { value: `*${escapeWildcard(w.toLowerCase())}*` } },
+        })), minimum_should_match: 1 } });
+    }
+    const tiers = normalizeSpendTiers(q.estimated_spend);
+    if (tiers.length) push({ terms: { estimated_spend: tiers } });
+    const lo = numberParamOrNaN(q.min_spend_usd), hi = numberParamOrNaN(q.max_spend_usd);
+    push(esRange('estimated_spend_usd', { gte: Number.isFinite(lo) ? lo : null, lte: Number.isFinite(hi) ? hi : null }));
+    if (Number.isFinite(numberParamOrNaN(q.min_trending_score))) {
+        push({ range: { trending_score: { gte: numberParamOrNaN(q.min_trending_score) } } });
+    }
+    if (q.funnel) {
+        const funnelValues = normalizeFunnelValues(q.funnel);
+        if (funnelValues.length) push({ terms: { funnel: funnelValues } });
+    }
+    const presetList = normalizePresetNames(q.filter);
+    filters.push(...buildEsPresetConditions(q.filter, q, { useFlags: schema && schema.flags, now }));
+    const industryValues = normalizeIndustryValues(q.industry);
+    const dedupeOn = dedupeEnabled(q);
+    let dedupeFallback = null;
+    if (dedupeOn) {
+        if (schema && schema.groupRep) push({ term: { is_group_rep: true } });
+        else dedupeFallback = 'schema';
+    }
+    push({ range: { last_seen: { gte: now - STALE_AD_MAX_AGE_MS } } }); // tuoi 45 ngay, luon co
+    if (industryValues.length) push({ terms: { [industryField]: industryValues } });
+    push({ terms: { creative_rank: hideEntertainmentEnabled(q, industryValues) ? [0, 1] : [0, 1, 2] } });
+    const sortInfo = resolveSearchSort(q.filter, q, { hasCreativeRank: schema && schema.rank, hasPresetPriority: schema && schema.priority });
+    if (sortInfo.rankFirst) {
+        // Khac Mongo cu co chu dich: exists ap cho CA list lan total (Mongo bo
+        // exists khi dem nen total co the > vu tru list). Sau FULL moi doc deu
+        // co preset_priority nen thuc te khong lech; doc thieu field thi total
+        // ES thap hon dung bang so doc khong bao gio hien duoc.
+        for (const f of RANK_FIRST_EXISTS_FIELDS) if (f in sortInfo.sortOptions) push({ exists: { field: f } });
+    }
+    const scalingSortThumbOnly = shouldForceThumbnailForScalingSort(sortInfo, presetList);
+    if (scalingSortThumbOnly) push({ term: { has_real_thumbnail: true } });
+    return { filters, presetList, industryValues, sortInfo, scalingSortThumbOnly, dedupeOn, dedupeFallback };
+}
+
+// Sort ES. Missing theo Mongo (null/missing la nho nhat): asc -> _first,
+// desc -> _last. Tie-break ad_archive_id asc (Mongo cu khong co tie-break,
+// thu tu hoa khong xac dinh; them de phan trang on dinh).
+// Relevance: co text va (khong sort_by hoac sort_by=relevance) thi _score
+// TOAN CUC (rank-first thi preset_priority/creative_rank truoc, dung thu tu
+// JS re-sort cu) — khac ban cu o cho ban cu chi re-sort TRONG trang Mongo da
+// cat theo score, nen trang 1+ co the khac; day la relevance dung nghia.
+// sort_order bi bo qua khi relevance (nhu cu) va khi presetSort (resolveSearchSort).
+function buildEsSort(sortInfo, q, keyword) {
+    const entries = Object.entries(sortInfo.sortOptions);
+    const fieldSort = ([field, order]) => ({ [field]: { order: order === 1 ? 'asc' : 'desc', missing: order === 1 ? '_first' : '_last' } });
+    const tie = { ad_archive_id: { order: 'asc', missing: '_last' } };
+    if (keyword && (q.sort_by === undefined || sortInfo.relevance)) {
+        const rankEntries = sortInfo.rankFirst
+            ? entries.filter(([f]) => f === 'preset_priority' || f === 'creative_rank') : [];
+        return [...rankEntries.map(fieldSort), { _score: { order: 'desc' } }, tie];
+    }
+    return [...entries.map(fieldSort), tie];
+}
+
+function buildEsSearchRequest(q, schema, opts) {
+    const built = buildEsSearchFilters(q, schema, opts);
+    if (built.unsupported) return built;
+    const keyword = (opts && opts.keyword) || '';
+    const page = (opts && opts.page) || 1;
+    const limit = (opts && opts.limit) || 100;
+    const bool = { filter: built.filters };
+    if (opts && opts.textQuery) bool.must = [opts.textQuery];
+    return {
+        ...built,
+        request: {
+            query: { bool },
+            sort: buildEsSort(built.sortInfo, q, keyword),
+            from: (page - 1) * limit,
+            size: limit,
+            track_total_hits: true,
+            _source: ['ad_archive_id'],
+        },
+    };
+}
+
+// Readiness: mapping du field + du lieu da FULL bang code moi. PUT mapping
+// xong ma chua FULL thi field moi trong -> bat co luc do se rong, nen phai
+// dem es_schema_version=2 (mac dinh >=90% doc; ES khong xoa doc cu nen khong
+// doi 100%, chinh bang ES_FULL_SEARCH_MIN_COVERAGE). Cache 5 phut, 1 query
+// size=0 + 1 agg filter.
+const ES_FULL_PROBE_TTL_MS = 5 * 60 * 1000;
+let esFullProbeCache = { at: 0, index: null, probe: null };
+let esFullProbeInFlight = null;
+function resetEsFullProbe() { esFullProbeCache = { at: 0, index: null, probe: null }; esFullProbeInFlight = null; }
+async function refreshEsFullProbe(esClient, index) {
+    const now = Date.now();
+    if (esFullProbeCache.probe && esFullProbeCache.index === index && now - esFullProbeCache.at < ES_FULL_PROBE_TTL_MS) return esFullProbeCache.probe;
+    if (esFullProbeInFlight) return esFullProbeInFlight;
+    esFullProbeInFlight = (async () => {
+        let probe;
+        try {
+            // maxRetries 0 + timeout tuong minh: mac dinh client retry co
+            // backoff lam 1 probe ES down mat ~7s (do test 100k 11/12), cong
+            // probe dedupe cu thanh request dau ~19s. Fallback Mongo nhanh
+            // hon retry. Cung quy tac da ap cho probe dedupe + text ES cu.
+            const mapping = await esClient.indices.getMapping({ index },
+                { requestTimeout: esSearchTimeoutMs(), maxRetries: 0 });
+            const first = Object.values(mapping || {})[0];
+            const props = first?.mappings?.properties || mapping?.mappings?.properties || {};
+            const missing = ES_REQUIRED_FIELDS.filter((f) => !props[f]);
+            const industry = props.industry;
+            const industryField = industry && industry.type === 'keyword' ? 'industry'
+                : (industry && industry.type === 'text' && industry.fields && industry.fields.keyword ? 'industry.keyword' : null);
+            if (!industryField) missing.push('industry(keyword)');
+            if (missing.length) {
+                probe = { ready: false, reason: `mapping-thieu:${missing.join(',')}`, industryField: industryField || 'industry' };
+            } else {
+                const resp = await esClient.search({
+                    index, size: 0, track_total_hits: true,
+                    query: { match_all: {} },
+                    aggs: { v2: { filter: { term: { es_schema_version: ELASTIC_SCHEMA_VERSION } } } },
+                }, { requestTimeout: esSearchTimeoutMs(), maxRetries: 0 });
+                const total = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? 0);
+                const v2 = resp.aggregations?.v2?.doc_count ?? 0;
+                const minCoverageRaw = Number(process.env.ES_FULL_SEARCH_MIN_COVERAGE);
+                const minCoverage = Number.isFinite(minCoverageRaw) && minCoverageRaw >= 0 && minCoverageRaw <= 1 ? minCoverageRaw : 0.9;
+                const coverage = total > 0 ? v2 / total : 0;
+                probe = total > 0 && coverage >= minCoverage
+                    ? { ready: true, industryField, total, v2, coverage }
+                    : { ready: false, reason: `chua-full:v2=${v2}/${total}`, industryField, total, v2, coverage };
+            }
+        } catch (e) {
+            probe = { ready: false, reason: `es-loi:${e.message}`, industryField: 'industry' };
+        }
+        if (!probe.ready) console.warn('[Search API] ES full search chua san sang, fallback Mongo:', probe.reason);
+        esFullProbeCache = { at: Date.now(), index, probe };
+        return probe;
+    })();
+    try { return await esFullProbeInFlight; } finally { esFullProbeInFlight = null; }
+}
+
+async function esSearchOnce(esClient, index, request) {
+    const timeoutMs = esSearchTimeoutMs();
+    const resp = await esClient.search(
+        { index, timeout: `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ...request },
+        { requestTimeout: timeoutMs + 2000, maxRetries: 0 });
+    const hits = resp.hits?.hits || [];
+    const total = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? hits.length);
+    return { hits, total, took: resp.took };
+}
+
+// Chay duong ES cho /api/ads/search. Tra null = caller chay duong Mongo cu
+// nguyen ven (moi ly do fallback deu log). Khong bao gio tra rong am tham khi
+// ES chua san sang/loi.
+async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit, keyword }) {
+    if ((page - 1) * limit + limit > esMaxResultWindow()) {
+        console.warn(`[Search API] ES full: from+size=${(page - 1) * limit + limit} vuot max_result_window=${esMaxResultWindow()}, fallback Mongo (FE toi da trang 50 x 30).`);
+        return null;
+    }
+    const probe = await refreshEsFullProbe(esClient, index);
+    if (!probe.ready) return null;
+    const now = Date.now();
+    const baseOpts = { now, industryField: probe.industryField, keyword, page, limit };
+    // Text 3 luot nhu cu, nhung moi luot da gom moi filter: phrase co hit
+    // trong tap da loc thi CHI phrase (khong tron token-AND). Gia: text hiem
+    // co the ton 2-3 round-trip ES; text pho bien dung o luot 1.
+    const passes = keyword
+        ? [['phrase', buildPhraseSearchQuery(keyword, false)],
+           ['strict', buildTextSearchQuery(keyword, true, false)],
+           ['non-strict', buildTextSearchQuery(keyword, false, false)]]
+        : [[null, null]];
+    let built = null, result = null, passUsed = null;
+    try {
+        for (const [name, textQuery] of passes) {
+            built = buildEsSearchRequest(q, schema, { ...baseOpts, textQuery });
+            if (built.unsupported) {
+                console.warn('[Search API] ES full khong ho tro shape nay, fallback Mongo:', built.unsupported);
+                return null;
+            }
+            result = await esSearchOnce(esClient, index, built.request);
+            passUsed = name;
+            if (result.total > 0) break;
+        }
+    } catch (e) {
+        console.warn('[Search API] ES full search loi/timeout, fallback Mongo:', e.message);
+        return null;
+    }
+    if (keyword && result.total === 0) {
+        // Giu regex substring Mongo cu (vd go mot phan tu ma analyzer khong
+        // tach token): duong cu tu quyet dinh regex hay 0 nhu truoc day.
+        console.warn('[Search API] ES full: text 0 hit o ca 3 luot, fallback duong Mongo cu.');
+        return null;
+    }
+    const ids = result.hits.map((h) => String(h?._source?.ad_archive_id || h?._id)).filter(Boolean);
+    let docs = [];
+    if (ids.length) {
+        const runFetch = (useHint) => {
+            const cursor = adsCol.find({ ad_archive_id: { $in: ids } })
+                .project(SEARCH_PROJECTION).maxTimeMS(SEARCH_FIND_MAX_TIME_MS);
+            if (useHint) cursor.hint('ad_archive_id_unique');
+            return cursor.toArray();
+        };
+        try { docs = await runFetch(true); } catch (hintErr) {
+            if (isCountTimeoutError(hintErr)) throw hintErr;
+            console.warn('[Search API] ES full: Mongo fetch hint loi, thu lai khong hint:', hintErr.message);
+            docs = await runFetch(false);
+        }
+    }
+    const byId = new Map();
+    for (const d of docs) if (d.ad_archive_id != null && !byId.has(String(d.ad_archive_id))) byId.set(String(d.ad_archive_id), d);
+    let results = ids.map((id) => byId.get(id)).filter(Boolean);
+    if (results.length !== ids.length) {
+        // ES khong xoa doc cu (bulk index only): ID con trong ES nhung Mongo
+        // da khong con thi trang ngan hon limit, total van la total ES.
+        console.warn(`[Search API] ES full: ${ids.length - results.length}/${ids.length} ID khong con trong Mongo (ES stale).`);
+    }
+    if (built.dedupeOn && results.length > 1) {
+        const seenIds = new Set();
+        results = results.filter((d) => {
+            const rawId = d.ad_archive_id != null ? d.ad_archive_id : d._id;
+            if (rawId == null) return true;
+            if (seenIds.has(String(rawId))) return false;
+            seenIds.add(String(rawId));
+            return true;
+        });
+    }
+    stripExpiredVideoThumbs(results);
+    refreshIsActive(results);
+    if (esSearchDebugEnabled()) {
+        console.log(JSON.stringify({ tag: 'es-full-search', pass: passUsed, total: result.total, returned: results.length, took_ms: result.took, page, limit }));
+    }
+    return {
+        engine: 'elasticsearch',
+        body: {
+            success: true,
+            applied_presets: built.presetList,
+            applied_industries: built.industryValues,
+            applied_filters: {
+                text: q.text ? String(q.text) : null,
+                country: q.country ? normalizeCountryCodes(q.country) : [],
+                page_name: q.page_name ? String(q.page_name) : null,
+                domain: q.domain ? String(q.domain) : null,
+                is_active: q.is_active !== undefined ? parseActiveParam(q.is_active) ?? null : null,
+                industry: built.industryValues,
+                estimated_spend: normalizeSpendTiers(q.estimated_spend),
+                funnel: q.funnel ? normalizeFunnelValues(q.funnel) : [],
+                sort_by: built.sortInfo.sortOptions,
+                scaling_sort_thumbnail_only: built.scalingSortThumbOnly,
+                product_first: productFirstEnabled(q),
+                hide_entertainment: hideEntertainmentEnabled(q, built.industryValues),
+                dedupe: built.dedupeOn,
+            },
+            schema_fallback: {
+                lower_fields: !schema.lower,
+                country_fields: !schema.country,
+                industry_field: !schema.industry,
+                preset_flags: !schema.flags,
+                creative_rank: !schema.rank,
+                dedupe_group_fields: !schema.groupRep,
+                dedupe_priority: !schema.priority,
+            },
+            ...(built.dedupeFallback ? { dedupe_fallback: built.dedupeFallback } : {}),
+            pagination: { total: result.total, page, limit, pages: Math.ceil(result.total / limit) },
+            data: results,
+        },
+    };
+}
+
+// filter-stats tren ES: 1 query size=0 (total = chi tuoi 45 ngay nhu cu,
+// KHONG gate rank/rep; 3 preset = tuoi + rank[0,1] + rep khi schema co +
+// dieu kien preset). Tra null de fallback Mongo khi chua san sang/loi.
+function buildEsFilterStatsRequest(schema, opts) {
+    const now = (opts && opts.now) || Date.now();
+    const fresh = { range: { last_seen: { gte: now - STALE_AD_MAX_AGE_MS } } };
+    const aggs = {};
+    for (const name of ['new_ads', 'ready_to_scale', 'weekly_winner']) {
+        const filter = [...buildEsPresetConditions(name, {}, { useFlags: schema && schema.flags, now }),
+            { terms: { creative_rank: [0, 1] } }];
+        if (schema && schema.groupRep) filter.push({ term: { is_group_rep: true } });
+        aggs[name] = { filter: { bool: { filter } } };
+    }
+    return { size: 0, track_total_hits: true, query: { bool: { filter: [fresh] } }, aggs };
+}
+async function runEsFilterStats({ esClient, index, schema }) {
+    const probe = await refreshEsFullProbe(esClient, index);
+    if (!probe.ready) return null;
+    try {
+        const timeoutMs = esSearchTimeoutMs();
+        const resp = await esClient.search(
+            { index, timeout: `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ...buildEsFilterStatsRequest(schema, {}) },
+            { requestTimeout: timeoutMs + 2000, maxRetries: 0 });
+        const total = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? 0);
+        const presets = {};
+        for (const name of ['new_ads', 'ready_to_scale', 'weekly_winner']) presets[name] = resp.aggregations?.[name]?.doc_count ?? 0;
+        if (esSearchDebugEnabled()) console.log(JSON.stringify({ tag: 'es-filter-stats', total, presets, took_ms: resp.took }));
+        return { engine: 'elasticsearch', body: { success: true, data: { total, presets, defaults: FILTER_DEFAULTS, industries: INDUSTRIES, schema_fallback: { preset_flags: !schema.flags, industry_field: !schema.industry } } } };
+    } catch (e) {
+        console.warn('[Search API] ES filter-stats loi/timeout, fallback Mongo:', e.message);
+        return null;
+    }
+}
+
 function initSearchServer(dbInstance) {
     const esClient = new Client({ node: process.env.ELASTICSEARCH_URL || 'http://localhost:9200' });
-    const ELASTIC_INDEX = 'fb_ads_analyzer';
+    const ELASTIC_INDEX = process.env.ELASTICSEARCH_INDEX || 'fb_ads_analyzer';
 
     const adsCol = dbInstance.collection('analyzed_ads');
 
@@ -2735,6 +3200,17 @@ function initSearchServer(dbInstance) {
             // match chữ trong tập đó (xem khối PRESET-KEYWORD bên dưới).
             // Mọi trường hợp khác giữ nguyên đường cũ qua applyLegacyTextSearch.
             const keyword = text ? (Array.isArray(text) ? text.map(x => String(x).trim()).filter(Boolean).join(" ") : String(text).trim()) : '';
+            // FULL-ES (co ES_FULL_SEARCH, mac dinh tat): tra null o moi truong
+            // hop chua san sang/loi/shape khong ho tro -> toan bo duong Mongo
+            // cu ben duoi chay nguyen ven.
+            if (esFullSearchEnabled()) {
+                const esOut = await runEsFullSearch({ esClient, index: ELASTIC_INDEX, adsCol, q, schema, page, limit, keyword });
+                if (esOut) {
+                    if (esSearchDebugEnabled()) res.set('X-Search-Engine', esOut.engine);
+                    return res.json(esOut.body);
+                }
+                if (esSearchDebugEnabled()) res.set('X-Search-Engine', 'mongodb-fallback');
+            }
             // Đường ứng viên-trước: preset đường cờ + từ khóa (#61) HOẶC
             // combo text + lọc nước/ngành không preset (mở rộng 04/12,
             // BUG-1). candidateMatchedTotal: total suy ra từ tập matched
@@ -2766,14 +3242,17 @@ function initSearchServer(dbInstance) {
 
                     // Phrase-first: match đúng cụm trước; 0 hit mới rơi xuống
                     // token-AND (strict) rồi non-strict như cũ.
-                    let esResponse = await esClient.search({ ...esParams, query: buildPhraseSearchQuery(keyword, esDedupeAvailable) });
+                    // maxRetries 0 (giu requestTimeout mac dinh khi ES song):
+                    // ES down thi loi ngay xuong regex Mongo o catch, khong
+                    // treo backoff retry moi request text.
+                    let esResponse = await esClient.search({ ...esParams, query: buildPhraseSearchQuery(keyword, esDedupeAvailable) }, { maxRetries: 0 });
                     let hits = esResponse.hits?.hits || [];
                     if (!hits.length) {
-                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) });
+                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, true, esDedupeAvailable) }, { maxRetries: 0 });
                         hits = esResponse.hits?.hits || [];
                     }
                     if (!hits.length) {
-                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, false, esDedupeAvailable) });
+                        esResponse = await esClient.search({ ...esParams, query: buildTextSearchQuery(keyword, false, esDedupeAvailable) }, { maxRetries: 0 });
                         hits = esResponse.hits?.hits || [];
                     }
                     // Total thật ES khớp (để báo total_capped): hits.total
@@ -3091,15 +3570,7 @@ function initSearchServer(dbInstance) {
             // do BUG-4; chỉ khi KHÔNG có $in mới chạy không hint.
             const runFind = (useHint) => {
                 const cursor = adsCol.find(query)
-                    .project({
-                        ad_archive_id: 1, ad_library_url: 1, page_name: 1, page_like_count: 1, text: 1, link: 1, domain: 1,
-                        start_date: 1, seen_count: 1, score: 1, level: 1, trending_score: 1, scaling_score: 1,
-                        estimated_spend_usd: 1, estimated_spend_min_usd: 1, estimated_spend_max_usd: 1,
-                        estimated_spend: 1, estimated_spend_source: 1, estimated_spend_capped: 1, country_inferred: 1, estimated_reach: 1, estimated_reach_min: 1, estimated_reach_max: 1,
-                        duplicates_count: 1, duration_days: 1, cpm_used: 1, spend_diversify: 1, spend_lang_mult: 1, ad_language: 1, filter_signals: 1, industry: 1, creative_kind: 1, creative_rank: 1, thumbnail_r2: 1, duplicate_group_key: 1, duplicate_group_size: 1, is_group_rep: 1, preset_priority: 1,
-                        scaling_level: 1, funnel: 1, analyzed_at: 1,
-                        thumbnail_local: 1, is_active: 1, last_seen: 1, images: { $slice: 1 }, videos: { $slice: 1 }
-                    })
+                    .project(SEARCH_PROJECTION)
                     .sort(sortOptions).skip(skip).limit(limit).maxTimeMS(SEARCH_FIND_MAX_TIME_MS);
                 if (useHint) cursor.hint(useHint);
                 return cursor.toArray();
@@ -3211,6 +3682,14 @@ function initSearchServer(dbInstance) {
     app.get('/api/ads/filter-stats', async (req, res) => {
         try {
             const schema = await refreshSchemaProbe(adsCol);
+            if (esFullSearchEnabled()) {
+                const esOut = await runEsFilterStats({ esClient, index: ELASTIC_INDEX, schema });
+                if (esOut) {
+                    if (esSearchDebugEnabled()) res.set('X-Search-Engine', esOut.engine);
+                    return res.json(esOut.body);
+                }
+                if (esSearchDebugEnabled()) res.set('X-Search-Engine', 'mongodb-fallback');
+            }
             // Total + badge preset chỉ đếm ad tươi (last_seen <= 45 ngày)
             // để khớp với list đã ẩn ad chết cũ; total cũ dùng
             // estimatedDocumentCount đếm cả ad chết nên lệch với list.
@@ -3450,7 +3929,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS, normalizeLevelWords, escapeWildcard, buildEsPresetConditions, buildEsCountryCondition, buildEsSearchFilters, buildEsSort, buildEsSearchRequest, buildEsFilterStatsRequest, runEsFullSearch, runEsFilterStats, refreshEsFullProbe, resetEsFullProbe, esFullSearchEnabled, esMaxResultWindow, ELASTIC_SCHEMA_VERSION, ES_REQUIRED_FIELDS, SEARCH_PROJECTION };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
