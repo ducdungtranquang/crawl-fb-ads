@@ -3146,6 +3146,17 @@ function initSearchServer(dbInstance) {
     app.use('/static/images', express.static(imageStoragePath));
     app.use(checkSpecialHeader);
 
+    // ===== BO QUET ADS 1 NUT BAM (14/12/2026) =====
+    // Engine/state rieng trong ./scan/, mount sau internal token, deps tiem
+    // tuong minh (khong circular require). KHONG sua hanh vi search chung:
+    // scan co query ES rieng, loi that khi ES chua san sang, khong fallback.
+    require('./scan/scan-routes').mountScanRoutes(app, {
+        adsCol, esClient, index: ELASTIC_INDEX,
+        helpers: { buildEsCountryCondition, countryMatchValues, normalizeCountryCodes,
+            refreshEsFullProbe, refreshSchemaProbe, getFreshness, stripExpiredVideoThumbs,
+            ACTIVE_WINDOW_MS, STALE_AD_MAX_AGE_MS, SEARCH_FIND_MAX_TIME_MS },
+    });
+
     // ===== ADS TƯƠNG TỰ (dùng chung cho detail + endpoint /similar) =====
     // Tầng similar (xem buildSimilarTiers ở module-level): cùng Domain
     // (khớp chính xác, index domain_score) -> cùng Page (index page_score)
