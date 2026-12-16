@@ -17,9 +17,25 @@ const MAX_AD_JSON_BYTES = 64 * 1024;  // 1 ad tối đa ~64KB JSON
 const MAX_TEXT_LEN = 10000;
 const MAX_IMAGES = 20;
 const MAX_VIDEOS = 10;
-const MAX_CONTRIBUTORS = 20;
-const SEEN_THRESHOLD_MS = 10 * 60 * 1000; // giống crawler: 10 phút mới tăng seen_count
 const DETAIL_HISTORY_LIMIT = 200;         // giống crawler
+const MAX_COLLATION_COUNT = 100;          // trần mặc định cho ad user gửi (có thể đổi)
+const MIN_AD_DATE_SEC = Date.UTC(2015, 0, 1) / 1000; // start/end_date sớm nhất chấp nhận
+const MAX_URL_LEN = 2000;
+const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // agent token sống 30 ngày (mặc định, có thể đổi)
+// Enum platform CHỈ gồm giá trị đã thấy trong payload/fixture thật của app
+// và crawler (publisher_platform: ['FACEBOOK', 'INSTAGRAM']). Giá trị lạ
+// bị bỏ field, không reject cả ad; có bằng chứng payload mới thì bổ sung.
+const ALLOWED_PLATFORMS = ['FACEBOOK', 'INSTAGRAM'];
+// Host media Meta đã verify từ code/fixture crawler thật trong workspace:
+// scontent.*.fna.fbcdn.net, video.*.fna.fbcdn.net, scontent.fbcdn.net,
+// video.fbcdn.net. KHÔNG có bằng chứng fbsbx.com trong payload/code đã
+// kiểm nên không đưa vào allowlist.
+const MEDIA_HOST_SUFFIX = 'fbcdn.net';
+const MEDIA_URL_KEYS = [
+  'original_image_url', 'resized_image_url', 'watermarked_resized_image_url',
+  'url', 'image', 'src',
+  'video_url', 'video_hd_url', 'video_sd_url', 'video_preview_image_url',
+];
 
 function normalizeText(s) {
   return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -33,10 +49,69 @@ function extractDomain(url) {
   }
 }
 
+/** Chỉ nhận string thật; sai kiểu → null (không ép object/number thành chuỗi). */
 function strOrNull(v, maxLen) {
-  if (v == null) return null;
-  const s = String(v);
-  return maxLen && s.length > maxLen ? s.slice(0, maxLen) : s;
+  if (typeof v !== 'string' || v.length === 0) return null;
+  return maxLen && v.length > maxLen ? v.slice(0, maxLen) : v;
+}
+
+/** String hợp lệ đầu tiên trong các ứng viên (field top-level rồi snapshot). */
+function pickString(maxLen, ...candidates) {
+  for (const c of candidates) {
+    const s = strOrNull(c, maxLen);
+    if (s != null) return s;
+  }
+  return null;
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * URL media Meta hợp lệ: https, không credential, cổng mặc định/443,
+ * host là fbcdn.net hoặc subdomain của nó. Trả URL đã parse (href)
+ * hoặc null. Dùng cả lúc ingest lẫn trong thumbnail worker (kể cả
+ * từng bước redirect) để server không bao giờ fetch URL tùy ý.
+ */
+function sanitizeMediaUrl(v) {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_URL_LEN) return null;
+  let u;
+  try { u = new URL(v.trim()); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  if (u.port && u.port !== '443') return null;
+  const host = u.hostname.toLowerCase();
+  if (host !== MEDIA_HOST_SUFFIX && !host.endsWith('.' + MEDIA_HOST_SUFFIX)) return null;
+  return u.href;
+}
+
+/** Landing link: chỉ http/https parse được, có host, không credential. Sai → null. */
+function sanitizeLink(v) {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_URL_LEN) return null;
+  let u;
+  try { u = new URL(v.trim()); } catch { return null; }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return null;
+  if (u.username || u.password) return null;
+  return u.href;
+}
+
+/** ID dạng số: string chữ số không 0 ở đầu; number chỉ khi safe integer. */
+function sanitizeNumericId(v, re) {
+  let s = null;
+  if (typeof v === 'string') s = v.trim();
+  else if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) s = String(v);
+  return s && re.test(s) ? s : null;
+}
+
+/**
+ * Epoch giây trong [2015-01-01, giờ server + 1 ngày]. Ngoài khoảng,
+ * sai kiểu hoặc không hữu hạn → null (bỏ field nhất quán, không reject ad).
+ */
+function sanitizeEpochSec(v, now) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  const sec = Math.floor(v);
+  const max = Math.floor(now / 1000) + 24 * 3600;
+  return sec >= MIN_AD_DATE_SEC && sec <= max ? sec : null;
 }
 
 function sanitizeMediaList(list, maxItems) {
@@ -44,11 +119,13 @@ function sanitizeMediaList(list, maxItems) {
   const out = [];
   for (const item of list.slice(0, maxItems)) {
     if (typeof item === 'string') {
-      out.push(item.slice(0, 2000));
-    } else if (item && typeof item === 'object') {
+      const u = sanitizeMediaUrl(item);
+      if (u) out.push(u);
+    } else if (isPlainObject(item)) {
       const clean = {};
-      for (const k of ['original_image_url', 'url', 'image', 'src', 'video_url', 'video_preview_image_url']) {
-        if (typeof item[k] === 'string') clean[k] = item[k].slice(0, 2000);
+      for (const k of MEDIA_URL_KEYS) {
+        const u = sanitizeMediaUrl(item[k]);
+        if (u) clean[k] = u;
       }
       if (Object.keys(clean).length > 0) out.push(clean);
     }
@@ -57,36 +134,75 @@ function sanitizeMediaList(list, maxItems) {
 }
 
 /**
- * Sanitize 1 ad agent gửi lên → object đúng các field crawler trích xuất
- * (extractAds trong crawler-vn.js). Field lạ bị loại bỏ.
- * Trả null nếu ad không hợp lệ tối thiểu.
+ * Sanitize 1 ad agent gửi lên → object allowlist đúng các field crawler
+ * trích xuất. Dữ liệu client là KHÔNG tin cậy:
+ *  - ID string số không 0 ở đầu (number chỉ safe integer);
+ *  - bắt buộc page_name hoặc page_id số, và ít nhất text/headline/media;
+ *  - sai kiểu thì bỏ field (không ép kiểu), collation kẹp 1..100,
+ *    start/end epoch giây 2015..now+1 ngày (end < start → bỏ end),
+ *    link http/https, media https host Meta allowlist, platform enum;
+ *  - snapshot thô của client KHÔNG được lưu: snapshot tối thiểu được
+ *    dựng lại từ field đã validate (đủ các field FE đang đọc:
+ *    body.text, title, link_description, cta_text, link_url, page_name,
+ *    page_profile_picture_url, images, videos).
+ * Trả null nếu ad không đạt tối thiểu.
  */
-function sanitizeAd(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const idRaw = raw.ad_archive_id;
-  if (typeof idRaw !== 'string' && typeof idRaw !== 'number') return null;
-  const adArchiveId = String(idRaw).trim();
-  if (!/^\d{5,25}$/.test(adArchiveId)) return null;
+function sanitizeAd(raw, now = Date.now()) {
+  if (!isPlainObject(raw)) return null;
+  const adArchiveId = sanitizeNumericId(raw.ad_archive_id, /^[1-9]\d{4,24}$/);
+  if (!adArchiveId) return null;
 
-  const snap = raw.snapshot && typeof raw.snapshot === 'object' ? raw.snapshot : {};
-  const text = strOrNull(raw.text != null ? raw.text : (snap.body && snap.body.text), MAX_TEXT_LEN);
-  const headline = strOrNull(raw.headline != null ? raw.headline : snap.title, 2000);
-  const description = strOrNull(raw.description != null ? raw.description : snap.link_description, 4000);
-  const cta = strOrNull(raw.cta != null ? raw.cta : snap.cta_text, 500);
-  const link = strOrNull(raw.link != null ? raw.link : snap.link_url, 2000);
-  const images = sanitizeMediaList(raw.images != null ? raw.images : snap.images, MAX_IMAGES);
-  const videos = sanitizeMediaList(raw.videos != null ? raw.videos : snap.videos, MAX_VIDEOS);
+  const snap = isPlainObject(raw.snapshot) ? raw.snapshot : {};
+  const snapBody = isPlainObject(snap.body) ? snap.body : {};
+  const text = pickString(MAX_TEXT_LEN, raw.text, snapBody.text);
+  const headline = pickString(2000, raw.headline, snap.title);
+  const description = pickString(4000, raw.description, snap.link_description);
+  const cta = pickString(500, raw.cta, snap.cta_text);
+  const link = sanitizeLink(raw.link) || sanitizeLink(snap.link_url);
+  const images = sanitizeMediaList(Array.isArray(raw.images) ? raw.images : snap.images, MAX_IMAGES);
+  const videos = sanitizeMediaList(Array.isArray(raw.videos) ? raw.videos : snap.videos, MAX_VIDEOS);
+  const pageId = sanitizeNumericId(raw.page_id, /^[1-9]\d{0,24}$/);
+  const pageName = pickString(500, raw.page_name, snap.page_name);
+  const pageProfilePictureUrl = sanitizeMediaUrl(snap.page_profile_picture_url);
 
-  const startDate = Number(raw.start_date);
-  const endDate = Number(raw.end_date);
+  const hasPage = Boolean(pageId || (pageName && pageName.trim()));
+  const hasContent = Boolean(
+    (text && text.trim()) || (headline && headline.trim()) || images.length > 0 || videos.length > 0,
+  );
+  if (!hasPage || !hasContent) return null;
+
+  const startDate = sanitizeEpochSec(raw.start_date, now);
+  let endDate = sanitizeEpochSec(raw.end_date, now);
+  if (startDate != null && endDate != null && endDate < startDate) endDate = null;
+
+  const collationRaw = typeof raw.collation_count === 'number' && Number.isFinite(raw.collation_count)
+    ? Math.floor(raw.collation_count) : 1;
+  const platforms = [];
+  if (Array.isArray(raw.platforms)) {
+    for (const p of raw.platforms) {
+      if (typeof p !== 'string') continue;
+      const norm = p.trim().toUpperCase();
+      if (ALLOWED_PLATFORMS.includes(norm) && !platforms.includes(norm)) platforms.push(norm);
+    }
+  }
 
   return {
     ad_archive_id: adArchiveId,
-    collation_count: Number.isFinite(Number(raw.collation_count)) && Number(raw.collation_count) > 0
-      ? Math.floor(Number(raw.collation_count)) : 1,
-    page_id: strOrNull(raw.page_id, 100),
-    page_name: strOrNull(raw.page_name, 500),
-    snapshot: snap,
+    collation_count: Math.min(MAX_COLLATION_COUNT, Math.max(1, collationRaw)),
+    page_id: pageId,
+    page_name: pageName,
+    snapshot: {
+      body: { text },
+      title: headline,
+      link_description: description,
+      cta_text: cta,
+      link_url: link,
+      page_name: pageName,
+      page_id: pageId,
+      page_profile_picture_url: pageProfilePictureUrl,
+      images,
+      videos,
+    },
     text,
     headline,
     description,
@@ -94,12 +210,10 @@ function sanitizeAd(raw) {
     link,
     images,
     videos,
-    start_date: Number.isFinite(startDate) && startDate > 0 ? Math.floor(startDate) : null,
-    end_date: Number.isFinite(endDate) && endDate > 0 ? Math.floor(endDate) : null,
+    start_date: startDate,
+    end_date: endDate,
     is_active: raw.is_active === true ? true : (raw.is_active === false ? false : null),
-    platforms: Array.isArray(raw.platforms)
-      ? raw.platforms.filter((p) => typeof p === 'string').slice(0, 10).map((p) => p.slice(0, 50))
-      : [],
+    platforms,
     normalized_text: normalizeText(text),
   };
 }
@@ -110,7 +224,7 @@ function sanitizeAd(raw) {
  * Batch quá lớn / không phải mảng → ok=false (từ chối cả batch).
  * Ad lẻ lỗi → ghi vào errors nhưng vẫn nhận các ad còn lại.
  */
-function validateIngestBatch(body) {
+function validateIngestBatch(body, now = Date.now()) {
   const errors = [];
   const ads = body && Array.isArray(body.ads) ? body.ads : null;
   if (!ads) return { ok: false, errors: ['Body phải có field "ads" là mảng'], ads: [] };
@@ -119,6 +233,7 @@ function validateIngestBatch(body) {
     return { ok: false, errors: [`Batch vượt quá ${MAX_BATCH_ADS} quảng cáo`], ads: [] };
   }
   const valid = [];
+  const indices = []; // vị trí gốc của từng ad hợp lệ (để tính phần batch đã tiêu thụ)
   for (let i = 0; i < ads.length; i++) {
     const ad = ads[i];
     try {
@@ -130,14 +245,15 @@ function validateIngestBatch(body) {
       errors.push(`ads[${i}] không serialize được`);
       continue;
     }
-    const clean = sanitizeAd(ad);
+    const clean = sanitizeAd(ad, now);
     if (!clean) {
-      errors.push(`ads[${i}] thiếu ad_archive_id dạng số hợp lệ`);
+      errors.push(`ads[${i}] không hợp lệ (id/page/nội dung tối thiểu)`);
       continue;
     }
     valid.push(clean);
+    indices.push(i);
   }
-  return { ok: valid.length > 0, errors, ads: valid };
+  return { ok: valid.length > 0, errors, ads: valid, indices, total: ads.length };
 }
 
 /* ---------- Dựng raw doc đúng shape crawler (saveAdAndDetailDirectly) ---------- */
@@ -191,12 +307,13 @@ function buildDetailEntry(ad, keyword, now) {
 
 /**
  * Dựng doc mới cho fb_ads.ads — sao chép đúng cấu trúc crawler ghi
- * (newAdDoc trong saveAdAndDetailDirectly), cộng thêm:
- *   source: 'user_agent', contributors: [email], contributor_count.
+ * (newAdDoc trong saveAdAndDetailDirectly), cộng thêm source: 'user_agent'.
+ * KHÔNG ghi email user vào ads (analyzer spread raw doc sang analyzed và
+ * detail trả nguyên doc); audit theo user đã có ở agent_jobs/agent_usage.
  * thumbnail_r2/thumbnail_local để null lúc insert; thumbnail worker
  * điền sau (hoặc video URL tạm nếu ad không có ảnh — xem thumb-worker).
  */
-function buildRawDoc(ad, { keyword = null, contributor = null, now = Date.now() } = {}) {
+function buildRawDoc(ad, { keyword = null, now = Date.now() } = {}) {
   const domain = extractDomain(ad.link);
   const detailEntry = buildDetailEntry({ ...ad, domain }, keyword, now);
   return {
@@ -225,48 +342,23 @@ function buildRawDoc(ad, { keyword = null, contributor = null, now = Date.now() 
     last_keyword: keyword,
     current_creative_signature: buildDetailSignature(ad),
     source: 'user_agent',
-    contributors: contributor ? [contributor] : [],
-    contributor_count: contributor ? 1 : 0,
   };
 }
 
 /**
  * Quyết định upsert cho 1 ad (logic thuần, không chạm DB):
- *  - existing == null → { action: 'insert', doc }
- *  - đã có → { action: 'update', update: { $set, $addToSet? } }
- *    theo đúng crawler: last_seen=now, seen_count tăng nếu cách lần
- *    trước >10 phút, collation_count cập nhật; cộng thêm contributor
- *    (tối đa MAX_CONTRIBUTORS) và keyword_mentions.
- * Trả kèm needsThumbnail: doc trùng mà chưa có thumbnail_r2 thật
- * (null hoặc đang là video URL tạm) thì worker nên thử lấy ảnh.
+ *  - existing == null → { action: 'insert', doc, needsThumbnail: true }
+ *  - đã có → CHỈ { $max: { last_seen: now } } bằng giờ server (ms).
+ *    User không sửa được nội dung, collation_count, seen_count,
+ *    keyword_mentions, contributors hay thumbnail của ad cũ; không có
+ *    delete/$unset/replace. $max nên last_seen không bao giờ lùi.
+ *    needsThumbnail luôn false cho ad cũ.
  */
-function decideUpsert(existing, ad, { keyword = null, contributor = null, now = Date.now() } = {}) {
+function decideUpsert(existing, ad, { keyword = null, now = Date.now() } = {}) {
   if (!existing) {
-    return { action: 'insert', doc: buildRawDoc(ad, { keyword, contributor, now }), needsThumbnail: true };
+    return { action: 'insert', doc: buildRawDoc(ad, { keyword, now }), needsThumbnail: true };
   }
-  const shouldIncrease = now - (existing.last_seen || 0) > SEEN_THRESHOLD_MS;
-  const newCount = shouldIncrease ? (existing.seen_count || 0) + 1 : existing.seen_count;
-
-  const set = {
-    last_seen: now,
-    seen_count: newCount,
-    collation_count: ad.collation_count || 1,
-  };
-  const addToSet = {};
-  if (keyword) addToSet.keyword_mentions = keyword;
-
-  const contributors = Array.isArray(existing.contributors) ? existing.contributors : [];
-  if (contributor && !contributors.includes(contributor) && contributors.length < MAX_CONTRIBUTORS) {
-    addToSet.contributors = contributor;
-    set.contributor_count = contributors.length + 1;
-  }
-
-  const update = { $set: set };
-  if (Object.keys(addToSet).length > 0) update.$addToSet = addToSet;
-
-  const thumb = existing.thumbnail_r2;
-  const needsThumbnail = !thumb || /\.(mp4|mov|webm)(\?|$)/i.test(String(thumb));
-  return { action: 'update', update, needsThumbnail };
+  return { action: 'update', update: { $max: { last_seen: now } }, needsThumbnail: false };
 }
 
 /* ---------- Token + cap ---------- */
@@ -359,6 +451,20 @@ function issueToken() {
   return { token, tokenHash: hashToken(token) };
 }
 
+/**
+ * Token còn hiệu lực? Hết hạn theo expires_at; token legacy chưa có
+ * expires_at thì hạn = created_at + 30 ngày. Có revoked_at → từ chối.
+ * Thiếu cả expires_at lẫn created_at hợp lệ → từ chối (fail-closed).
+ */
+function isTokenValid(doc, now = Date.now()) {
+  if (!doc || doc.revoked_at) return false;
+  const expires = typeof doc.expires_at === 'number' && Number.isFinite(doc.expires_at)
+    ? doc.expires_at
+    : (typeof doc.created_at === 'number' && Number.isFinite(doc.created_at)
+      ? doc.created_at + TOKEN_TTL_MS : null);
+  return expires != null && now < expires;
+}
+
 /** Ngày theo giờ VN (UTC+7) dạng YYYY-MM-DD — khóa đếm cap theo ngày. */
 function dayKeyVN(now = Date.now()) {
   return new Date(now + 7 * 3600 * 1000).toISOString().slice(0, 10);
@@ -386,7 +492,7 @@ function firstImageUrl(ad) {
   for (const img of imgs) {
     if (!img) continue;
     if (typeof img === 'string') return img;
-    const u = img.original_image_url || img.url || img.image || img.src;
+    const u = img.original_image_url || img.resized_image_url || img.url || img.image || img.src;
     if (u) return u;
   }
   return null;
@@ -398,7 +504,7 @@ function videoUrlForAd(ad) {
   for (const v of vids) {
     if (!v) continue;
     if (typeof v === 'string') return v;
-    const u = v.video_url || v.url || v.src;
+    const u = v.video_url || v.video_hd_url || v.video_sd_url || v.url || v.src;
     if (u) return u;
   }
   return null;
@@ -416,9 +522,13 @@ function videoPreviewUrlForAd(ad) {
 module.exports = {
   MAX_BATCH_ADS,
   MAX_AD_JSON_BYTES,
-  MAX_CONTRIBUTORS,
-  SEEN_THRESHOLD_MS,
   DETAIL_HISTORY_LIMIT,
+  MAX_COLLATION_COUNT,
+  MIN_AD_DATE_SEC,
+  TOKEN_TTL_MS,
+  ALLOWED_PLATFORMS,
+  sanitizeMediaUrl,
+  sanitizeLink,
   normalizeText,
   extractDomain,
   sanitizeAd,
@@ -429,6 +539,7 @@ module.exports = {
   decideUpsert,
   hashToken,
   issueToken,
+  isTokenValid,
   dayKeyVN,
   applyDailyCap,
   PLAN_KEYS,
