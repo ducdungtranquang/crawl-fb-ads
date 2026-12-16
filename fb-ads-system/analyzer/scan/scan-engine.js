@@ -29,6 +29,17 @@ const SCAN_PROJECTION = {
   creative_rank: 1, creative_kind: 1, is_group_rep: 1, duplicate_group_key: 1,
   duplicate_group_size: 1, duration_days: 1, start_date: 1, last_seen: 1, first_seen: 1,
   estimated_spend_usd: 1, estimated_reach: 1, scaling_score: 1, filter_signals: 1, analyzed_at: 1,
+  score: 1, trending_score: 1, estimated_spend: 1, domain: 1, domain_lower: 1,
+  page_name_lower: 1, image_keys: 1, video_keys: 1, page_ads_count: 1, domain_ads_count: 1,
+};
+
+const SIGNAL_FIELDS = {
+  new: 'is_new_ad', weekly_winner: 'is_weekly_winner', ready_to_scale: 'is_ready_to_scale',
+};
+const ES_SORT_FIELDS = {
+  duplicates: 'duplicate_group_size', spend: 'estimated_spend_usd', reach: 'estimated_reach',
+  score: 'score', trending: 'trending_score', scaling: 'scaling_score',
+  last_seen: 'last_seen', start_date: 'start_date', run_days: 'duration_days',
 };
 
 function esTimeoutMs(env = process.env) {
@@ -57,8 +68,37 @@ function excludedIndustries(criteria) {
   return PHYSICAL_EXCLUDED_INDUSTRIES.filter((i) => !criteria.industries.includes(i));
 }
 function allowedRanks(criteria) {
+  if (criteria.product_only) return [0];
   // physical_only: 0/1. Tắt: vẫn chặn 3 gambling / 4 spam.
   return criteria.physical_only ? [0, 1] : [0, 1, 2];
+}
+
+function domainClause(d) {
+  return { bool: { should: [
+    { term: { domain_lower: d } },
+    { term: { domain_suffixes: d } },
+  ], minimum_should_match: 1 } };
+}
+function anyClause(clauses) {
+  return clauses.length === 1 ? clauses[0]
+    : { bool: { should: clauses, minimum_should_match: 1 } };
+}
+function scanEsSort(criteria) {
+  const sortBy = criteria.sort_by || 'duplicates';
+  const order = criteria.sort_order || 'desc';
+  if (sortBy === 'duplicates' && order === 'desc') {
+    // Giu NGUYEN sort ban dau cho bo cu.
+    return [
+      { duplicate_group_size: { order: 'desc', missing: '_last' } },
+      { start_date: { order: 'desc', missing: '_last' } },
+      { ad_archive_id: { order: 'asc' } },
+    ];
+  }
+  const field = ES_SORT_FIELDS[sortBy] || ES_SORT_FIELDS.duplicates;
+  const sort = [{ [field]: { order, missing: '_last' } }];
+  if (field !== 'duplicate_group_size') sort.push({ duplicate_group_size: { order: 'desc', missing: '_last' } });
+  sort.push({ last_seen: { order: 'desc', missing: '_last' } }, { ad_archive_id: { order: 'asc' } });
+  return sort;
 }
 
 /** Query ES ứng viên. now/industryField/schema truyền vào để test xác định. */
@@ -72,17 +112,53 @@ function buildScanEsQuery(criteria, { now, industryField, schema, helpers }) {
   if (criteria.status === 'paused') push({ range: { last_seen: { lt: now - helpers.ACTIVE_WINDOW_MS } } });
   push({ term: { is_group_rep: true } });
   push({ terms: { creative_rank: allowedRanks(criteria) } });
-  push({ range: { duplicate_group_size: { gte: criteria.min_duplicate } } });
+  push(rangeClause('duplicate_group_size', { gte: criteria.min_duplicate, lte: criteria.max_duplicate }));
   push(rangeClause('duration_days', { gte: criteria.run_days_min, lte: criteria.run_days_max }));
-  push(rangeClause('estimated_spend_usd', { gte: criteria.min_spend_usd }));
-  push(rangeClause('estimated_reach', { gte: criteria.min_reach }));
-  push(rangeClause('scaling_score', { gte: criteria.min_scaling }));
+  push(rangeClause('estimated_spend_usd', { gte: criteria.min_spend_usd, lte: criteria.max_spend_usd }));
+  push(rangeClause('estimated_reach', { gte: criteria.min_reach, lte: criteria.max_reach }));
+  push(rangeClause('scaling_score', { gte: criteria.min_scaling, lte: criteria.max_scaling }));
+  push(rangeClause('score', { gte: criteria.min_score, lte: criteria.max_score }));
+  push(rangeClause('trending_score', { gte: criteria.min_trending, lte: criteria.max_trending }));
+  if (criteria.last_seen_age_days_min != null || criteria.last_seen_age_days_max != null) {
+    push(rangeClause('last_seen', {
+      gte: criteria.last_seen_age_days_max == null ? null : now - criteria.last_seen_age_days_max * DAY_MS,
+      lte: criteria.last_seen_age_days_min == null ? null : now - criteria.last_seen_age_days_min * DAY_MS,
+    }));
+  }
+  if (criteria.ad_age_days_min != null || criteria.ad_age_days_max != null) {
+    const r = { format: 'epoch_second' };
+    if (criteria.ad_age_days_max != null) r.gte = Math.floor((now - criteria.ad_age_days_max * DAY_MS) / 1000);
+    if (criteria.ad_age_days_min != null) r.lte = Math.floor((now - criteria.ad_age_days_min * DAY_MS) / 1000);
+    push({ range: { start_date: r } });
+  }
+  if (criteria.spend_tiers && criteria.spend_tiers.length) {
+    push({ terms: { estimated_spend: criteria.spend_tiers } });
+  }
+  if (criteria.require_real_thumbnail) push({ term: { has_real_thumbnail: true } });
+  if (criteria.require_country_label) push({ term: { country_inferred: false } });
+  if (criteria.signals && criteria.signals.length) {
+    const clauses = criteria.signals.map((s) => ({ term: { ['filter_signals.' + SIGNAL_FIELDS[s]]: true } }));
+    if (criteria.signal_mode === 'all') clauses.forEach(push);
+    else push(anyClause(clauses));
+  }
+  if (criteria.include_pages && criteria.include_pages.length) {
+    push({ terms: { page_name_lower: criteria.include_pages } });
+  }
+  if (criteria.exclude_pages && criteria.exclude_pages.length) {
+    mustNot.push({ terms: { page_name_lower: criteria.exclude_pages } });
+  }
+  if (criteria.include_domains && criteria.include_domains.length) {
+    push(anyClause(criteria.include_domains.map(domainClause)));
+  }
+  if (criteria.exclude_domains && criteria.exclude_domains.length) {
+    mustNot.push(anyClause(criteria.exclude_domains.map(domainClause)));
+  }
   if (criteria.countries.length) {
     // Tái dùng chuẩn hóa bí danh + OTHER của searchApi, không hardcode mã.
     push(helpers.buildEsCountryCondition(criteria.countries.join(','), schema));
   }
   if (criteria.industries.length) push({ terms: { [industryField]: criteria.industries } });
-  const exclInd = excludedIndustries(criteria);
+  const exclInd = [...new Set([...excludedIndustries(criteria), ...(criteria.exclude_industries || [])])];
   if (exclInd.length) mustNot.push({ terms: { [industryField]: exclInd } });
   for (const ex of criteria.exclude_keywords) mustNot.push(phraseClause(ex));
 
@@ -93,11 +169,7 @@ function buildScanEsQuery(criteria, { now, industryField, schema, helpers }) {
 
   return {
     query: { bool: { must: [textQuery], filter: filters, ...(mustNot.length ? { must_not: mustNot } : {}) } },
-    sort: [
-      { duplicate_group_size: { order: 'desc', missing: '_last' } },
-      { start_date: { order: 'desc', missing: '_last' } },
-      { ad_archive_id: { order: 'asc' } },
-    ],
+    sort: scanEsSort(criteria),
     _source: ['ad_archive_id'],
     track_total_hits: true,
   };
@@ -125,6 +197,32 @@ function countryMatches(doc, countries, helpers) {
   return false;
 }
 
+function mediaTypeOf(doc) {
+  if (Array.isArray(doc.video_keys) && doc.video_keys.length) return 'video';
+  if (Array.isArray(doc.image_keys) && doc.image_keys.length) return 'image';
+  return 'unknown';
+}
+function hasRealThumbnail(doc) {
+  return typeof doc.thumbnail_r2 === 'string' && doc.thumbnail_r2 !== '' && !/\.mp4/i.test(doc.thumbnail_r2);
+}
+function startDateMs(v) {
+  const n = num(v);
+  if (n == null || n <= 0) return null;
+  return n > 1e12 ? n : n * 1000;
+}
+function domainMatches(doc, domains) {
+  const d = String(doc.domain_lower || doc.domain || '').trim().toLowerCase().replace(/^www\./, '');
+  return !!d && domains.some((x) => d === x || d.endsWith('.' + x));
+}
+function signalsOf(doc) {
+  const f = doc.filter_signals || {};
+  return {
+    new: f.is_new_ad === true,
+    weekly_winner: f.is_weekly_winner === true,
+    ready_to_scale: f.is_ready_to_scale === true,
+  };
+}
+
 /** Verify mọi điều kiện trừ duplicate (đếm lại riêng) và text (verifyText). */
 function verifyDoc(doc, criteria, now, helpers) {
   if (!doc || doc.is_group_rep !== true) return false;
@@ -136,6 +234,7 @@ function verifyDoc(doc, criteria, now, helpers) {
   if (!allowedRanks(criteria).includes(doc.creative_rank)) return false;
   if (criteria.industries.length && !criteria.industries.includes(doc.industry)) return false;
   if (excludedIndustries(criteria).includes(doc.industry)) return false;
+  if ((criteria.exclude_industries || []).includes(doc.industry)) return false;
   if (!countryMatches(doc, criteria.countries, helpers)) return false;
 
   const check = (value, min, max) => {
@@ -147,9 +246,35 @@ function verifyDoc(doc, criteria, now, helpers) {
     return true;
   };
   if (!check(doc.duration_days, criteria.run_days_min, criteria.run_days_max)) return false;
-  if (!check(doc.estimated_spend_usd, criteria.min_spend_usd, null)) return false;
-  if (!check(doc.estimated_reach, criteria.min_reach, null)) return false;
-  if (!check(doc.scaling_score, criteria.min_scaling, null)) return false;
+  if (!check(doc.estimated_spend_usd, criteria.min_spend_usd, criteria.max_spend_usd ?? null)) return false;
+  if (!check(doc.estimated_reach, criteria.min_reach, criteria.max_reach ?? null)) return false;
+  if (!check(doc.scaling_score, criteria.min_scaling, criteria.max_scaling ?? null)) return false;
+  if (!check(doc.score, criteria.min_score ?? null, criteria.max_score ?? null)) return false;
+  if (!check(doc.trending_score, criteria.min_trending ?? null, criteria.max_trending ?? null)) return false;
+  // Chi Mongo, nhung chi tren ung vien trong tran 1000; truncated van bao ro.
+  if (!check(doc.page_ads_count, criteria.page_ads_min ?? null, criteria.page_ads_max ?? null)) return false;
+  if (!check(doc.domain_ads_count, criteria.domain_ads_min ?? null, criteria.domain_ads_max ?? null)) return false;
+  if (!check((now - lastSeen) / DAY_MS, criteria.last_seen_age_days_min ?? null, criteria.last_seen_age_days_max ?? null)) return false;
+  if (criteria.ad_age_days_min != null || criteria.ad_age_days_max != null) {
+    const started = startDateMs(doc.start_date);
+    if (started == null || !check((now - started) / DAY_MS, criteria.ad_age_days_min ?? null, criteria.ad_age_days_max ?? null)) return false;
+  }
+  if (criteria.spend_tiers && criteria.spend_tiers.length && !criteria.spend_tiers.includes(doc.estimated_spend)) return false;
+  if (criteria.require_real_thumbnail && !hasRealThumbnail(doc)) return false;
+  if (criteria.require_country_label && doc.country_inferred !== false) return false;
+  if (criteria.media_type && mediaTypeOf(doc) !== criteria.media_type) return false;
+  if (criteria.signals && criteria.signals.length) {
+    const flags = signalsOf(doc);
+    const ok = criteria.signal_mode === 'all'
+      ? criteria.signals.every((s) => flags[s])
+      : criteria.signals.some((s) => flags[s]);
+    if (!ok) return false;
+  }
+  const pageLower = String(doc.page_name_lower || doc.page_name || '').trim().toLowerCase();
+  if (criteria.include_pages && criteria.include_pages.length && !criteria.include_pages.includes(pageLower)) return false;
+  if (criteria.exclude_pages && criteria.exclude_pages.includes(pageLower)) return false;
+  if (criteria.include_domains && criteria.include_domains.length && !domainMatches(doc, criteria.include_domains)) return false;
+  if (criteria.exclude_domains && domainMatches(doc, criteria.exclude_domains)) return false;
   return true;
 }
 
@@ -158,10 +283,11 @@ function isoFromMs(v) {
   return n == null ? null : new Date(n).toISOString();
 }
 function isoFromStartDate(v) {
-  // start_date analyzer ghi GIÂY epoch; phòng doc ms bất thường.
-  const n = num(v);
-  if (n == null || n <= 0) return null;
-  return new Date(n > 1e12 ? n : n * 1000).toISOString();
+  const n = startDateMs(v);
+  return n == null ? null : new Date(n).toISOString();
+}
+function ageDays(now, ms) {
+  return ms == null ? null : Math.max(0, Math.round(((now - ms) / DAY_MS) * 10) / 10);
 }
 
 function toResultItem(doc, textHit, duplicateCount, destination, now, helpers) {
@@ -195,6 +321,21 @@ function toResultItem(doc, textHit, duplicateCount, destination, now, helpers) {
     estimated_spend_usd: num(doc.estimated_spend_usd),
     estimated_reach: num(doc.estimated_reach),
     scaling_score: num(doc.scaling_score),
+    score: num(doc.score),
+    trending_score: num(doc.trending_score),
+    spend_tier: typeof doc.estimated_spend === 'string' ? doc.estimated_spend : null,
+    media_type: mediaTypeOf(doc),
+    has_real_thumbnail: hasRealThumbnail(doc),
+    domain: typeof doc.domain_lower === 'string' && doc.domain_lower ? doc.domain_lower
+      : (typeof doc.domain === 'string' && doc.domain ? doc.domain : null),
+    page_ads_count: num(doc.page_ads_count),
+    domain_ads_count: num(doc.domain_ads_count),
+    creative_kind: typeof doc.creative_kind === 'string' ? doc.creative_kind : null,
+    creative_rank: num(doc.creative_rank),
+    country_inferred: typeof doc.country_inferred === 'boolean' ? doc.country_inferred : null,
+    signals: signalsOf(doc),
+    last_seen_age_days: ageDays(now, num(doc.last_seen)),
+    ad_age_days: ageDays(now, startDateMs(doc.start_date)),
     matched_keywords: textHit.matched_keywords,
     matched_field: textHit.matched_field,
     matched_snippet: textHit.matched_snippet,
@@ -248,6 +389,25 @@ async function getDataMarks(adsCol, helpers, now) {
     analyzed_at: analyzedAt == null ? null : new Date(analyzedAt).toISOString(),
     last_seen_max: lastSeenMax == null ? null : new Date(lastSeenMax).toISOString(),
   };
+}
+
+function compareResults(a, b, criteria) {
+  const sortBy = criteria.sort_by || 'duplicates';
+  const order = criteria.sort_order || 'desc';
+  const value = (x) => ({
+    duplicates: x.duplicate_count, spend: x.estimated_spend_usd, reach: x.estimated_reach,
+    score: x.score, trending: x.trending_score, scaling: x.scaling_score,
+    last_seen: x.last_seen ? Date.parse(x.last_seen) : null,
+    start_date: x.start_date ? Date.parse(x.start_date) : null,
+    run_days: x.duration_days,
+  }[sortBy]);
+  const av = value(a); const bv = value(b);
+  if (av == null && bv != null) return 1; // thieu so lieu luon cuoi, ca asc lan desc
+  if (av != null && bv == null) return -1;
+  if (av != null && bv != null && av !== bv) return order === 'asc' ? av - bv : bv - av;
+  return b.duplicate_count - a.duplicate_count
+    || String(b.last_seen || '').localeCompare(String(a.last_seen || ''))
+    || a.ad_archive_id.localeCompare(b.ad_archive_id);
 }
 
 function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, candidateCap, env = process.env }) {
@@ -312,6 +472,7 @@ function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, 
           ? p.doc.duplicate_group_key : null;
         const dup = key ? (counts.get(key) || 0) : 1;
         if (dup < criteria.min_duplicate) continue; // lọc LẠI theo số đếm thật
+        if (criteria.max_duplicate != null && dup > criteria.max_duplicate) continue;
         const item = toResultItem(p.doc, p.textHit, dup, p.destination, now, helpers);
         const prev = byProduct.get(item.product_key);
         if (!prev || String(item.last_seen) > String(prev.last_seen)) byProduct.set(item.product_key, item);
@@ -321,10 +482,7 @@ function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, 
 
     // CONTRACT §7: chạm trần ứng viên HOẶC kết quả đã verify vượt results_per_run.
     const truncatedCandidates = esTotal > examined;
-    const results = [...byProduct.values()].sort((a, b) =>
-      b.duplicate_count - a.duplicate_count
-      || String(b.last_seen || '').localeCompare(String(a.last_seen || ''))
-      || a.ad_archive_id.localeCompare(b.ad_archive_id));
+    const results = [...byProduct.values()].sort((a, b) => compareResults(a, b, criteria));
     return {
       results: resultLimit ? results.slice(0, resultLimit) : results,
       verified_count: results.length,
@@ -340,5 +498,6 @@ function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, 
 
 module.exports = {
   createScanEngine, buildScanEsQuery, verifyDoc, toResultItem, getDataMarks,
+  compareResults, mediaTypeOf, signalsOf,
   SCAN_PROJECTION, DAY_MS,
 };

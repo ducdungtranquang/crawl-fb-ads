@@ -29,7 +29,17 @@ const PHYSICAL_EXCLUDED_INDUSTRIES = ['education', 'travel', 'finance', 'real_es
 
 const KEYWORD_MODES = ['any', 'all'];
 const SCAN_STATUSES = ['active', 'paused', 'all'];
-const SCAN_DESTINATIONS = ['messenger', 'landing', 'all'];
+const SCAN_DESTINATIONS = ['messenger', 'landing', 'unknown', 'all'];
+// Bo loc nang cao 16/12/2026. Chi field analyzer ghi that va ES schema v2 da
+// co (tru media/page-domain counts/destination: post-verify Mongo trong tran
+// ung vien hien co). Khong them FULL/index.
+const SCAN_MEDIA_TYPES = ['all', 'image', 'video'];
+const SCAN_SPEND_TIERS = ['LOW', 'MEDIUM', 'HIGH', 'VERY HIGH'];
+const SCAN_SIGNALS = ['new', 'weekly_winner', 'ready_to_scale'];
+const SCAN_SIGNAL_MODES = ['any', 'all'];
+const SCAN_SORT_FIELDS = ['duplicates', 'spend', 'reach', 'score', 'trending', 'scaling', 'last_seen', 'start_date', 'run_days'];
+const SCAN_SORT_ORDERS = ['desc', 'asc'];
+const MAX_PAGE_DOMAIN_ITEMS = 20;
 const TEXT_FIELDS = ['text', 'headline', 'description']; // KHÔNG page_name
 
 const MAX_NAME_LEN = 120;
@@ -74,6 +84,8 @@ module.exports = {
   SCAN_LIMITS, SCAN_CANDIDATE_CAP, SCAN_BATCH_SIZE, SCAN_TIMEZONE,
   SCAN_COUNTRIES, SCAN_INDUSTRIES, PHYSICAL_EXCLUDED_INDUSTRIES,
   KEYWORD_MODES, SCAN_STATUSES, SCAN_DESTINATIONS, TEXT_FIELDS,
+  SCAN_MEDIA_TYPES, SCAN_SPEND_TIERS, SCAN_SIGNALS, SCAN_SIGNAL_MODES,
+  SCAN_SORT_FIELDS, SCAN_SORT_ORDERS, MAX_PAGE_DOMAIN_ITEMS,
   MAX_NAME_LEN, MAX_KEYWORD_LEN, MAX_IDEMPOTENCY_KEY_LEN,
   LANDING_CACHE_TTL_MS, DIGEST_MAX_ITEMS,
   limitsForPlan, publicLimits, quotaDate, ScanError,
