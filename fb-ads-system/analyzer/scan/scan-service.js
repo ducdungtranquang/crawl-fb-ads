@@ -20,6 +20,8 @@
  */
 const {
   SCAN_COUNTRIES, SCAN_INDUSTRIES, KEYWORD_MODES, SCAN_STATUSES, SCAN_DESTINATIONS,
+  SCAN_MEDIA_TYPES, SCAN_SPEND_TIERS, SCAN_SIGNALS, SCAN_SIGNAL_MODES,
+  SCAN_SORT_FIELDS, SCAN_SORT_ORDERS, MAX_PAGE_DOMAIN_ITEMS,
   LANDING_CACHE_TTL_MS, limitsForPlan, publicLimits, quotaDate, ScanError,
 } = require('./scan-config');
 const { validateCriteria, validateName, assertKnownKeys } = require('./scan-criteria');
@@ -60,6 +62,20 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
       enums: {
         countries: SCAN_COUNTRIES, industries: SCAN_INDUSTRIES,
         keyword_modes: KEYWORD_MODES, statuses: SCAN_STATUSES, destinations: SCAN_DESTINATIONS,
+        media_types: SCAN_MEDIA_TYPES, spend_tiers: SCAN_SPEND_TIERS,
+        signals: SCAN_SIGNALS, signal_modes: SCAN_SIGNAL_MODES,
+        sort_fields: SCAN_SORT_FIELDS, sort_orders: SCAN_SORT_ORDERS,
+      },
+      // Field nang cao vang mat = trung tinh. Spend/reach/score la uoc tinh
+      // cua tool; active/last_seen chi la lan cuoi kho thay ad.
+      advanced_filters: {
+        defaults: { media_type: 'all', signal_mode: 'any', sort_by: 'duplicates', sort_order: 'desc' },
+        ranges: {
+          duplicate: { min: 1, max: 1000 }, last_seen_age_days: { min: 0, max: 45 },
+          ad_age_days: { min: 0, max: 3650 }, run_days: { min: 1, max: 365 },
+          page_domain_items: { max: MAX_PAGE_DOMAIN_ITEMS },
+        },
+        post_filter_fields: ['media_type', 'destination', 'page_ads_min', 'page_ads_max', 'domain_ads_min', 'domain_ads_max'],
       },
       data: await engine.getDataMarks(),
     };
