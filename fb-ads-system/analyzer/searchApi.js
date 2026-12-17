@@ -2940,32 +2940,88 @@ async function esSearchOnce(esClient, index, request) {
 //     cum; "dong gi" co the ra gia/giam/giay nen tap nay rong hon cum dung
 //     — chi xuat hien khi 2 lop tren 0, log pass=prefix de soi). Tien to
 //     1 ky tu / chi dau cau thi khong cuu. max_expansions 200 chan chi phi (50 cat tien to so ngan nhu 99 trong test 100k).
-// Analyzer index standard+lowercase+asciifolding: khong dau va hoa/thuong
+// Analyzer folded standard+lowercase+asciifolding: khong dau va hoa/thuong
 // nhu nhau ("Dong gia" = "dong gia" = "DONG GIA", cung tap trong cung
-// filter/sort), doi lai sai dau cung token sau folding van khop — Bryan
-// chon huong nay, khong post-verify dau. Query normalize NFC (clipboard/
-// macOS NFD). Total/phan trang exact theo lop da tra ket qua vi ES dem +
-// cat trang trong 1 query, khong over-fetch. 0 hit ca cac lop thi tra 0
-// cua ES, khong regex Mongo cham.
+// filter/sort) — day la lop RECALL, giu nguyen lam must. Uu tien dung dau
+// (17/12/2026): moi field co multi-field .exact (analyzer standard giu
+// dau, analyzer.js khai mapping + FULL populate). Chi khi query CO dau
+// (strip diacritics khac query goc, ke ca đ/Đ) moi them clause
+// match_phrase tren <field>.exact cung field/cung slop cua lop dang chay
+// lam should boost lon (EXACT_ACCENT_BOOST_MULTIPLIER x boost field) de
+// "dép" that xep tren "đẹp"/"dẹp" va cham folded, "đồng giá" tren cum va
+// cham. Query khong dau ("dong gia", "dep") KHONG them clause exact:
+// query y het ban cu, recall + thu tu khong doi (khong day ad viet khong
+// dau len tren ad viet dung dau chi vi user go khong dau).
+// Cau truc moi lop khi co dau: bool { must: [folded cu], should: [exact],
+// minimum_should_match: 0 }. Exact la should thuan: khong doi tap hit/
+// total cua lop, khong tao hit gia chan lop sau (folded exact-phrase 0 hit
+// thi van xuong near/prefix du exact clause co khop o dau do — exact chi
+// cong diem cho doc da qua must). Truoc khi FULL populate .exact (ke ca
+// khi mapping chua co sub-field) clause exact khong khop doc nao, must
+// folded van tra ket qua nhu cu, khong loi/0 hit. Sort tuong minh
+// (start_date/spend/reach/score...) khong dung _score (buildEsSort) nen
+// boost khong chen vao thu tu do; chi sort relevance (sort_by=relevance
+// hoac khong sort_by khi co text) moi xep theo _score da cong boost.
+// Duong legacy full_text_search/Mongo fallback KHONG co exact boost (giu
+// nguyen query cu, khong cham them): chi duong full-ES nay co.
+// Query + doc deu normalize NFC (clipboard/macOS NFD: "de\u0301p" boost
+// nhu "dép"); hoa/thuong do lowercase o ca 2 analyzer xu ly, đ/Đ giu
+// nguyen o .exact (khong fold thanh d).
+// Total/phan trang exact theo lop da tra ket qua vi ES dem + cat trang
+// trong 1 query, khong over-fetch. 0 hit ca cac lop thi tra 0 cua ES,
+// khong regex Mongo cham.
 const STRICT_TEXT_FIELDS = [['text', 10], ['headline', 8], ['description', 5], ['page_name', 3]];
 const NEAR_PHRASE_SLOP = 2;
+// He so boost dung dau so voi boost field folded. 20x: trong cung 1 lop,
+// doc dung dau o bat ky field nao (thap nhat page_name 3*20=60) van tren
+// doc va cham folded khop ca 4 field (10+8+5+3=26, truoc BM25 tf/idf/
+// norm) — dung dau la tin hieu chinh, field/tf/idf folded la phu. Thu tu
+// giua cac doc cung dung dau van theo boost field nhu cu (text > headline
+// > description > page_name) vi he so nhan chung.
+const EXACT_ACCENT_BOOST_MULTIPLIER = 20;
 function textQueryTokens(keyword) {
     return String(keyword).normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+}
+// Query co tin hieu dau hay khong: bo dau (ke ca đ->d) ma khac ban goc.
+// Nhan kw da normalize NFC + trim o caller.
+function hasAccentSignal(kw) {
+    return stripViDiacritics(kw) !== kw;
 }
 function perFieldTextQuery(makeClause) {
     return { bool: { should: STRICT_TEXT_FIELDS.map(([f, b]) => makeClause(f, b)), minimum_should_match: 1 } };
 }
+// Boc query folded lam must + clause exact lam should (chi khi co dau).
+// Khong dau thi tra nguyen foldedQuery (cau truc y het ban cu).
+function withExactAccentBoost(foldedQuery, kw, makeExactClause) {
+    if (!hasAccentSignal(kw)) return foldedQuery;
+    return {
+        bool: {
+            must: [foldedQuery],
+            should: STRICT_TEXT_FIELDS.map(([f, b]) => makeExactClause(f, b * EXACT_ACCENT_BOOST_MULTIPLIER)),
+            minimum_should_match: 0,
+        },
+    };
+}
 function buildStrictTextSearchQuery(keyword) {
     const kw = String(keyword).normalize('NFC').trim();
-    return perFieldTextQuery((field, boost) => ({ match_phrase: { [field]: { query: kw, slop: 0, boost } } }));
+    return withExactAccentBoost(
+        perFieldTextQuery((field, boost) => ({ match_phrase: { [field]: { query: kw, slop: 0, boost } } })),
+        kw,
+        (field, boost) => ({ match_phrase: { [`${field}.exact`]: { query: kw, slop: 0, boost } } }));
 }
 function buildNearTextSearchQuery(keyword) {
     const kw = String(keyword).normalize('NFC').trim();
-    return perFieldTextQuery((field, boost) => ({ match_phrase: { [field]: { query: kw, slop: NEAR_PHRASE_SLOP, boost } } }));
+    return withExactAccentBoost(
+        perFieldTextQuery((field, boost) => ({ match_phrase: { [field]: { query: kw, slop: NEAR_PHRASE_SLOP, boost } } })),
+        kw,
+        (field, boost) => ({ match_phrase: { [`${field}.exact`]: { query: kw, slop: NEAR_PHRASE_SLOP, boost } } }));
 }
 function buildPrefixTextSearchQuery(keyword) {
     const kw = String(keyword).normalize('NFC').trim();
-    return perFieldTextQuery((field, boost) => ({ match_phrase_prefix: { [field]: { query: kw, max_expansions: 200, boost } } }));
+    return withExactAccentBoost(
+        perFieldTextQuery((field, boost) => ({ match_phrase_prefix: { [field]: { query: kw, max_expansions: 200, boost } } })),
+        kw,
+        (field, boost) => ({ match_phrase_prefix: { [`${field}.exact`]: { query: kw, max_expansions: 200, boost } } }));
 }
 // Danh sach lop text theo thu tu; guard nam o day de unit test duoc.
 function buildTextSearchPasses(keyword) {
@@ -3997,7 +4053,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS, normalizeLevelWords, escapeWildcard, buildEsPresetConditions, buildEsCountryCondition, buildEsSearchFilters, buildEsSort, buildEsSearchRequest, buildStrictTextSearchQuery, buildNearTextSearchQuery, buildPrefixTextSearchQuery, buildTextSearchPasses, textQueryTokens, buildEsFilterStatsRequest, runEsFullSearch, runEsFilterStats, refreshEsFullProbe, resetEsFullProbe, esFullSearchEnabled, esMaxResultWindow, ELASTIC_SCHEMA_VERSION, ES_REQUIRED_FIELDS, SEARCH_PROJECTION };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS, normalizeLevelWords, escapeWildcard, buildEsPresetConditions, buildEsCountryCondition, buildEsSearchFilters, buildEsSort, buildEsSearchRequest, buildStrictTextSearchQuery, buildNearTextSearchQuery, buildPrefixTextSearchQuery, buildTextSearchPasses, textQueryTokens, hasAccentSignal, EXACT_ACCENT_BOOST_MULTIPLIER, buildEsFilterStatsRequest, runEsFullSearch, runEsFilterStats, refreshEsFullProbe, resetEsFullProbe, esFullSearchEnabled, esMaxResultWindow, ELASTIC_SCHEMA_VERSION, ES_REQUIRED_FIELDS, SEARCH_PROJECTION };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry

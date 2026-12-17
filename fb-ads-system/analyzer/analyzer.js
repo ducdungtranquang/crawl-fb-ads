@@ -1584,7 +1584,16 @@ function buildElasticDoc(ad) {
   const putNumber = (k) => { if (typeof ad[k] === 'number' && Number.isFinite(ad[k])) doc[k] = ad[k]; };
   const putBool = (k) => { if (typeof ad[k] === 'boolean') doc[k] = ad[k]; };
   // Text (copy_to full_text_search) + field hien thi cu van sync nhu truoc.
-  for (const k of ['ad_library_url', 'text', 'headline', 'description', 'page_name',
+  // 4 field text search normalize NFC truoc khi index: multi-field .exact
+  // (giu dau, xem mapping) index cung 1 _source voi field folded nen khong
+  // chuan hoa rieng tung sub-field duoc; NFC o day + NFC o query (searchApi)
+  // de doc NFD (clipboard/macOS/crawler) van khop exact nhu doc NFC. Folded
+  // analyzer (asciifolding) khong doi token, _source ES khong dung de hien
+  // thi (list lay tu Mongo) nen khong doi noi dung user thay.
+  for (const k of ['text', 'headline', 'description', 'page_name']) {
+    if (typeof ad[k] === 'string') doc[k] = ad[k].normalize('NFC');
+  }
+  for (const k of ['ad_library_url',
     'domain', 'level', 'estimated_spend', 'estimated_spend_source', 'funnel',
     'industry', 'scaling_level', 'page_name_lower', 'domain_lower',
     'creative_kind', 'duplicate_group_key']) putString(k);
@@ -1616,14 +1625,38 @@ function buildElasticDoc(ad) {
 // first_seen/analyzed_at la SO ms (long), chi start_date la date epoch_second
 // nhu index cu. Khong index normalized_text/link/thumbnail_r2/image_keys...:
 // khong endpoint ES nao loc chung (similar/detail van Mongo), index them chi
-// phinh dia + heap 1GB. vietnamese_analyzer giu nguyen.
+// phinh dia + heap 1GB. vietnamese_analyzer giu nguyen (folded, recall khong
+// dau). Them multi-field .exact cho 4 field text (17/12/2026): analyzer
+// built-in 'standard' = standard tokenizer + lowercase, GIU dau (dep/đẹp/
+// dẹp/dep khac token) de searchApi boost dung dau khi user go co dau.
+// Dung built-in thay vi custom analyzer co chu dich: index live chua co
+// analyzer custom trong settings, them analyzer moi phai close index +
+// update settings + open (downtime); built-in thi PUT _mapping them
+// multi-field vao index dang chay duoc ngay, khong dong index. NFC khong
+// lam bang char filter (icu_normalizer can plugin ICU, chua xac nhan co
+// tren VM) ma chuan hoa o buildElasticDoc (doc) + searchApi (query).
+// .exact khong copy_to, khong them _source (multi-field dung chung source
+// field goc): chi them inverted index (postings+positions+norms) cua 4
+// field nay, tuong duong ban copy thu 3 cua token text (field folded +
+// full_text_search copy_to da la 2 ban). Doc cu chi co .exact sau khi duoc
+// index lai (FULL sync ghi de tung doc); truoc do clause exact khong khop
+// doc nao nhung folded must van tra ket qua nhu cu (xem searchApi).
+// KHONG nang ELASTIC_SCHEMA_VERSION: .exact chi la boost cong them, khong
+// phai dieu kien readiness; nang version se lam probe searchApi (dem
+// es_schema_version=2 >=90%) rot xuong fallback Mongo cho toi khi FULL xong.
+const foldedTextField = () => ({
+  type: 'text',
+  analyzer: 'vietnamese_analyzer',
+  copy_to: 'full_text_search',
+  fields: { exact: { type: 'text', analyzer: 'standard' } },
+});
 const ELASTIC_INDEX_MAPPINGS = {
   properties: {
     ad_archive_id: { type: 'keyword' },
-    text: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-    headline: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-    description: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
-    page_name: { type: 'text', analyzer: 'vietnamese_analyzer', copy_to: 'full_text_search' },
+    text: foldedTextField(),
+    headline: foldedTextField(),
+    description: foldedTextField(),
+    page_name: foldedTextField(),
     domain: { type: 'keyword' },
     score: { type: 'double' },
     level: { type: 'keyword' },
@@ -1682,7 +1715,11 @@ const ELASTIC_INDEX_MAPPINGS = {
 };
 
 // Ke hoach cap nhat index CU (thuan, test duoc): chi THEM field thieu bang
-// PUT _mapping, khong doi kieu field da co. Ngoai le tuong thich da biet:
+// PUT _mapping, khong doi kieu field da co. Field text da co ma thieu
+// multi-field .exact thi them sub-field (PUT _mapping ho tro them
+// multi-field vao field dang ton tai; doc cu chi populate .exact khi index
+// lai o FULL). .exact da co ma sai type/analyzer = conflict (khong tu doi
+// analyzer cua sub-field da index). Ngoai le tuong thich da biet:
 // industry/estimated_spend_source tren index live nhieu kha nang la dynamic
 // text + .keyword (sync cu ghi ma mapping khong khai) — industry dung
 // industry.keyword luc query (searchApi tu do), estimated_spend_source
@@ -1707,7 +1744,27 @@ function planElasticMappingUpdate(existingProps) {
       if (Object.keys(addSub).length) propertiesToAdd.filter_signals = { properties: addSub };
       continue;
     }
-    if (cur.type === spec.type) continue;
+    if (cur.type === spec.type) {
+      if (spec.fields) {
+        const curFields = cur.fields || {};
+        const addFields = {};
+        for (const [sub, subSpec] of Object.entries(spec.fields)) {
+          const curSub = curFields[sub];
+          if (!curSub) addFields[sub] = subSpec;
+          // ES co the khong tra analyzer trong getMapping khi la mac dinh
+          // 'standard' — thieu analyzer nghia la standard, khong phai xung
+          // dot (neu khong, FULL thu 2 se tu dung oan).
+          else if (curSub.type !== subSpec.type
+            || (subSpec.analyzer && (curSub.analyzer || 'standard') !== subSpec.analyzer)) {
+            conflicts.push(`${name}.${sub}: live=${curSub.type}/${curSub.analyzer || 'standard'} can=${subSpec.type}/${subSpec.analyzer || '-'}`);
+          }
+        }
+        // PUT _mapping them multi-field: khai lai type cua field goc +
+        // fields chua sub-field moi; sub-field cu khac (neu co) giu nguyen.
+        if (Object.keys(addFields).length) propertiesToAdd[name] = { type: spec.type, fields: addFields };
+      }
+      continue;
+    }
     if ((name === 'industry' || name === 'estimated_spend_source')
       && cur.type === 'text' && cur.fields && cur.fields.keyword && cur.fields.keyword.type === 'keyword') {
       if (name === 'industry') industryField = 'industry.keyword';
@@ -1867,6 +1924,12 @@ async function ensureIndexExists(esClient) {
     const names = Object.keys(plan.propertiesToAdd);
     if (names.length) {
       await esClient.indices.putMapping({ index: ELASTIC_INDEX, properties: plan.propertiesToAdd });
+      // Luu y: PUT _mapping chi khai bao field/sub-field moi (vd
+      // text.exact); doc da index KHONG tu co du lieu o field moi. FULL
+      // chay ngay sau day sync ghi de tung doc (bulk index theo _id) nen
+      // .exact populate dan theo tien do FULL, day du khi FULL xong. Doc
+      // stale khong con trong Mongo thi khong duoc ghi lai, van thieu
+      // .exact (chi mat boost dung dau, folded van khop nhu cu).
       console.log('[Elasticsearch] Da them field mapping moi:', names.join(', '));
     }
     console.log('[Elasticsearch] industry query field:', plan.industryField);
