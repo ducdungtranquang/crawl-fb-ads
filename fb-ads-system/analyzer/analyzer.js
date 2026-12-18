@@ -1776,9 +1776,17 @@ function planElasticMappingUpdate(existingProps) {
             conflicts.push(`${name}.${sub}: live=${curSub.type}/${curSub.analyzer || 'standard'} can=${subSpec.type}/${subSpec.analyzer || '-'}`);
           }
         }
-        // PUT _mapping them multi-field: khai lai type cua field goc +
-        // fields chua sub-field moi; sub-field cu khac (neu co) giu nguyen.
-        if (Object.keys(addFields).length) propertiesToAdd[name] = { type: spec.type, fields: addFields };
+        // PUT _mapping them multi-field vao field DA CO: phai khai lai
+        // NGUYEN spec cua field goc (type + analyzer + copy_to + moi tham
+        // so bat bien khac) roi chi thay fields bang sub-field moi. Thieu
+        // analyzer thi ES hieu la 'default' va nem illegal_argument_
+        // exception "Cannot update parameter [analyzer] from
+        // [vietnamese_analyzer] to [default]" (loi FULL production
+        // 19/12/2026); thieu copy_to cung bi coi la doi mapping.
+        // Sub-field cu khac (neu co) khong khai lai thi ES giu nguyen.
+        if (Object.keys(addFields).length) {
+          propertiesToAdd[name] = { ...spec, fields: addFields };
+        }
       }
       continue;
     }
