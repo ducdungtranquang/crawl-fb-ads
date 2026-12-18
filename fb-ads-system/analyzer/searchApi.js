@@ -3,6 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const { Client } = require('@elastic/elasticsearch');
+const { resolvePresetAnchor, anchorMetadata, computeDatasetAnchorMs } = require('./preset-anchor');
 
 const app = express();
 
@@ -279,10 +280,64 @@ const STALE_AD_MAX_AGE_MS = STALE_AD_MAX_AGE_DAYS * 24 * 3600 * 1000;
 function buildFreshAdCondition(nowMs = Date.now()) {
     return { last_seen: { $gte: nowMs - STALE_AD_MAX_AGE_MS } };
 }
-function buildActiveCondition(activeBool) {
-    const cutoff = Date.now() - ACTIVE_WINDOW_MS;
+// Active LUÔN theo now thật, không neo anchor (xem preset-anchor.js):
+// dữ liệu stale thì "Đang chạy" ít/0 là đúng nghĩa, không giả danh.
+function buildActiveCondition(activeBool, nowMs = Date.now()) {
+    const cutoff = nowMs - ACTIVE_WINDOW_MS;
     if (activeBool === true) return { last_seen: { $gte: cutoff } };
     return { last_seen: { $lt: cutoff } };
+}
+
+// ===== DATASET ANCHOR (preset khi stale, 18/12/2026) =====
+// Anchor từ analyzed_ads (đúng kho list/badge hiển thị), cache 10 phút
+// + single-flight để không query mỗi request; query mẫu top-1000
+// last_seen qua idx_last_seen là rẻ. Anchor null (kho rỗng/lỗi) cache
+// ngắn 60s rồi thử lại, fallback now + applied=false. ES path dùng
+// chung anchor Mongo này (không agg ES riêng) để ES/Mongo/badge/list
+// không lệch mốc. Định nghĩa robust/ngưỡng 48h ở preset-anchor.js.
+const DATASET_ANCHOR_CACHE_TTL_MS = 10 * 60 * 1000;
+const DATASET_ANCHOR_NULL_TTL_MS = 60 * 1000;
+const datasetAnchorCache = { at: 0, anchorMs: null, hasValue: false, nullAt: 0, inFlight: null };
+function resetDatasetAnchorCache() {
+    datasetAnchorCache.at = 0; datasetAnchorCache.anchorMs = null;
+    datasetAnchorCache.hasValue = false; datasetAnchorCache.nullAt = 0;
+    datasetAnchorCache.inFlight = null;
+}
+async function getDatasetAnchorInfo(adsCol, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    if (datasetAnchorCache.hasValue && now - datasetAnchorCache.at < DATASET_ANCHOR_CACHE_TTL_MS) {
+        return resolvePresetAnchor(datasetAnchorCache.anchorMs, now);
+    }
+    if (datasetAnchorCache.nullAt && now - datasetAnchorCache.nullAt < DATASET_ANCHOR_NULL_TTL_MS) {
+        return resolvePresetAnchor(datasetAnchorCache.hasValue ? datasetAnchorCache.anchorMs : null, now);
+    }
+    if (datasetAnchorCache.inFlight) {
+        const anchorMs = await datasetAnchorCache.inFlight;
+        return resolvePresetAnchor(anchorMs, now);
+    }
+    datasetAnchorCache.inFlight = (async () => {
+        const anchorMs = await computeDatasetAnchorMs(adsCol, now);
+        if (anchorMs === null) {
+            datasetAnchorCache.nullAt = now;
+            return datasetAnchorCache.hasValue ? datasetAnchorCache.anchorMs : null;
+        }
+        datasetAnchorCache.at = now;
+        datasetAnchorCache.anchorMs = anchorMs;
+        datasetAnchorCache.hasValue = true;
+        datasetAnchorCache.nullAt = 0;
+        return anchorMs;
+    })();
+    try {
+        const anchorMs = await datasetAnchorCache.inFlight;
+        return resolvePresetAnchor(anchorMs, now);
+    } finally {
+        datasetAnchorCache.inFlight = null;
+    }
+}
+// Preset đã biết (new/scale/winner) mới được neo cổng tươi 45 ngày;
+// normal search giữ tươi theo now để total không đổi bất ngờ.
+function hasKnownPreset(presets) {
+    return normalizePresetNames(presets).some((p) => FLAG_PRESET_NAMES.has(p));
 }
 
 // Bug 5 (26/11): nhãn Active/Paused trên card phải khớp điều kiện lọc.
@@ -1108,6 +1163,21 @@ function resolveSearchSort(presets, q, opts) {
     const requestedSort = presetSort ? presetSort.field : (normalizedField || 'score');
     const requestedOrder = presetSort ? presetSort.order : normalizeSortOrder(q.sort_order);
     const safeSortField = ALLOWED_SORT_FIELDS.has(String(requestedSort)) ? String(requestedSort) : 'score';
+    // Tie-break ổn định cho sort trending/scaling (preset winner/scale
+    // mặc định lẫn sort tường minh): điểm trending/scaling hòa nhau rất
+    // nhiều (số nguyên nhỏ) nên không tie-break thì phân trang Mongo
+    // không xác định, trang sau có thể lặp/bỏ ad. Sau field chính:
+    // score desc -> start_date desc -> ad_archive_id asc (duy nhất).
+    // ES áp cùng thứ tự này (buildEsSort) nên ES/Mongo nhất quán.
+    // Sort khác (start_date/score/spend/relevance...) giữ nguyên như cũ.
+    const addTieBreaks = (sortOptions) => {
+        if (safeSortField === 'trending_score' || safeSortField === 'scaling_score') {
+            if (!('score' in sortOptions)) sortOptions.score = -1;
+            if (!('start_date' in sortOptions)) sortOptions.start_date = -1;
+            sortOptions.ad_archive_id = 1;
+        }
+        return sortOptions;
+    };
     if (hasPreset && (hasCreativeRank || hasPresetPriority) && productFirstEnabled(q)) {
         // Ưu tiên preset trước: preset_priority (sản phẩm lên trước,
         // giải trí xuống sau), rồi creative_rank, rồi sort của preset.
@@ -1117,9 +1187,9 @@ function resolveSearchSort(presets, q, opts) {
         if (hasPresetPriority) sortOptions.preset_priority = 1;
         if (hasCreativeRank) sortOptions.creative_rank = 1;
         sortOptions[safeSortField] = requestedOrder;
-        return { sortOptions, rankFirst: true, relevance: relevanceRequested };
+        return { sortOptions: addTieBreaks(sortOptions), rankFirst: true, relevance: relevanceRequested };
     }
-    return { sortOptions: { [safeSortField]: requestedOrder }, rankFirst: false, relevance: relevanceRequested };
+    return { sortOptions: addTieBreaks({ [safeSortField]: requestedOrder }), rankFirst: false, relevance: relevanceRequested };
 }
 
 // Bug 4 (26/11): sort "Điểm Scaling" thuần (không preset) không qua
@@ -2019,7 +2089,11 @@ function resolveSearchHint(q, query, sortOptions, mode) {
     const hasSpend = spendTiers.length > 0;
     const flags = queryFlagPresets(query, q);
     const sortKeys = sortOptions ? Object.keys(sortOptions) : [];
-    const sortField = sortKeys[sortKeys.length - 1];
+    // Field sort chính = key đầu tiên không phải rank/tie-break phụ.
+    // (Trước đây lấy key cuối; sort trending/scaling nay có tie-break
+    // score/start_date/ad_archive_id ở cuối nên key cuối không còn là
+    // field chính — hint phải theo field chính như cũ.)
+    const sortField = sortKeys.find((k) => k !== 'preset_priority' && k !== 'creative_rank');
     const isList = mode === 'list';
     const needed = (Math.max(parseInt(q.page, 10) || 1, 1) - 1)
         * Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100)
@@ -2221,6 +2295,10 @@ const REAL_THUMBNAIL_COND = { $and: [
 
 function buildPresetConditions(presets, q, opts) {
     const useFlags = !opts || opts.useFlags !== false;
+    // Mốc recency preset: presetNow (anchor khi stale) do caller truyền;
+    // không truyền thì now như cũ (test/gọi trực tiếp không vỡ).
+    const presetNow = (opts && typeof opts.presetNow === 'number') ? opts.presetNow
+        : (opts && typeof opts.now === 'number' ? opts.now : Date.now());
     const conds = [];
     const list = normalizePresetNames(presets);
     for (const p of list) {
@@ -2274,13 +2352,14 @@ function buildPresetConditions(presets, q, opts) {
                 ];
                 const maxSeenAge = numParam(q.winner_max_seen_age_days, FILTER_DEFAULTS.winner_max_seen_age_days);
                 if (maxSeenAge > 0) {
-                    // "Còn chạy": khớp 1 trong 3 cách ghi nhận recency (last_seen
-                    // tính theo ms như analyzer, filter_signals, hoặc is_active).
-                    parts.push({ $or: [
-                        { last_seen: { $gte: Date.now() - maxSeenAge * 24 * 3600 * 1000 } },
-                        { 'filter_signals.is_recently_seen': true },
-                        { is_active: true },
-                    ] });
+                    // Recency winner = last_seen >= presetNow - maxSeenAge
+                    // (anchor khi stale, now khi tươi) — đúng định nghĩa cờ
+                    // analyzer. Bỏ 2 nhánh OR cũ (is_recently_seen/is_active):
+                    // đó là cờ tại thời điểm FULL cũ, khi dữ liệu stale chúng
+                    // giữ ad ngoài cửa sổ ở lại / rớt ad trong cửa sổ tùy tuổi
+                    // cờ, làm computed lệch flag/badge. last_seen là sự thật
+                    // duy nhất, khớp cả 2 đường.
+                    parts.push({ last_seen: { $gte: presetNow - maxSeenAge * 24 * 3600 * 1000 } });
                 }
                 parts.push(REAL_THUMBNAIL_COND);
                 conds.push({ $and: parts });
@@ -2672,6 +2751,7 @@ function esRange(field, bounds, extra) {
 function buildEsPresetConditions(presets, q, opts) {
     const useFlags = !opts || opts.useFlags !== false;
     const now = (opts && opts.now) || Date.now();
+    const presetNow = (opts && typeof opts.presetNow === 'number') ? opts.presetNow : now;
     const conds = [];
     const thumb = { term: { has_real_thumbnail: true } };
     for (const p of normalizePresetNames(presets)) {
@@ -2705,11 +2785,9 @@ function buildEsPresetConditions(presets, q, opts) {
                     ], minimum_should_match: 1 } });
                 const maxSeenAge = numParam(q.winner_max_seen_age_days, FILTER_DEFAULTS.winner_max_seen_age_days);
                 if (maxSeenAge > 0) {
-                    conds.push({ bool: { should: [
-                        { range: { last_seen: { gte: now - maxSeenAge * 24 * 3600 * 1000 } } },
-                        { term: { 'filter_signals.is_recently_seen': true } },
-                        { term: { is_active: true } },
-                    ], minimum_should_match: 1 } });
+                    // Cùng định nghĩa Mongo computed/flag: chỉ last_seen
+                    // >= presetNow - maxSeenAge (bỏ OR cờ cũ, xem Mongo).
+                    conds.push({ range: { last_seen: { gte: presetNow - maxSeenAge * 24 * 3600 * 1000 } } });
                 }
                 conds.push(thumb);
             }
@@ -2740,6 +2818,7 @@ function buildEsCountryCondition(countryParam, schema) {
 // dung regex tren field goc; ES khong co ban lower dang tin thi khong doan).
 function buildEsSearchFilters(q, schema, opts) {
     const now = (opts && opts.now) || Date.now();
+    const presetNow = (opts && typeof opts.presetNow === 'number') ? opts.presetNow : now;
     const industryField = (opts && opts.industryField) || 'industry';
     const filters = [];
     const push = (c) => { if (c) filters.push(c); };
@@ -2785,7 +2864,7 @@ function buildEsSearchFilters(q, schema, opts) {
         if (funnelValues.length) push({ terms: { funnel: funnelValues } });
     }
     const presetList = normalizePresetNames(q.filter);
-    filters.push(...buildEsPresetConditions(q.filter, q, { useFlags: schema && schema.flags, now }));
+    filters.push(...buildEsPresetConditions(q.filter, q, { useFlags: schema && schema.flags, now, presetNow }));
     const industryValues = normalizeIndustryValues(q.industry);
     const dedupeOn = dedupeEnabled(q);
     let dedupeFallback = null;
@@ -2793,7 +2872,10 @@ function buildEsSearchFilters(q, schema, opts) {
         if (schema && schema.groupRep) push({ term: { is_group_rep: true } });
         else dedupeFallback = 'schema';
     }
-    push({ range: { last_seen: { gte: now - STALE_AD_MAX_AGE_MS } } }); // tuoi 45 ngay, luon co
+    // Tuoi 45 ngay luon co: preset da biet thi neo anchor khi stale
+    // (presetNow), normal search giu now de total khong doi bat ngo.
+    // Active o tren van theo now that nen active+preset stale: active thang.
+    push({ range: { last_seen: { gte: (hasKnownPreset(q.filter) ? presetNow : now) - STALE_AD_MAX_AGE_MS } } });
     if (industryValues.length) push({ terms: { [industryField]: industryValues } });
     push({ terms: { creative_rank: hideEntertainmentEnabled(q, industryValues) ? [0, 1] : [0, 1, 2] } });
     const sortInfo = resolveSearchSort(q.filter, q, { hasCreativeRank: schema && schema.rank, hasPresetPriority: schema && schema.priority });
@@ -2821,12 +2903,15 @@ function buildEsSort(sortInfo, q, keyword) {
     const entries = Object.entries(sortInfo.sortOptions);
     const fieldSort = ([field, order]) => ({ [field]: { order: order === 1 ? 'asc' : 'desc', missing: order === 1 ? '_first' : '_last' } });
     const tie = { ad_archive_id: { order: 'asc', missing: '_last' } };
+    // sortOptions trending/scaling da co tie-break score/start_date/
+    // ad_archive_id (resolveSearchSort) — khong lap lai ad_archive_id.
+    const hasIdTie = entries.some(([f]) => f === 'ad_archive_id');
     if (keyword && (q.sort_by === undefined || sortInfo.relevance)) {
         const rankEntries = sortInfo.rankFirst
             ? entries.filter(([f]) => f === 'preset_priority' || f === 'creative_rank') : [];
         return [...rankEntries.map(fieldSort), { _score: { order: 'desc' } }, tie];
     }
-    return [...entries.map(fieldSort), tie];
+    return hasIdTie ? entries.map(fieldSort) : [...entries.map(fieldSort), tie];
 }
 
 function buildEsSearchRequest(q, schema, opts) {
@@ -3038,7 +3123,7 @@ function buildTextSearchPasses(keyword) {
 // Chay duong ES cho /api/ads/search. Tra null = caller chay duong Mongo cu
 // nguyen ven (moi ly do fallback deu log). Khong bao gio tra rong am tham khi
 // ES chua san sang/loi.
-async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit, keyword }) {
+async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit, keyword, anchorInfo }) {
     if ((page - 1) * limit + limit > esMaxResultWindow()) {
         console.warn(`[Search API] ES full: from+size=${(page - 1) * limit + limit} vuot max_result_window=${esMaxResultWindow()}, fallback Mongo (FE toi da trang 50 x 30).`);
         return null;
@@ -3046,7 +3131,8 @@ async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit
     const probe = await refreshEsFullProbe(esClient, index);
     if (!probe.ready) return null;
     const now = Date.now();
-    const baseOpts = { now, industryField: probe.industryField, keyword, page, limit };
+    const anchor = anchorInfo || await getDatasetAnchorInfo(adsCol, now);
+    const baseOpts = { now, presetNow: anchor.presetNowMs, industryField: probe.industryField, keyword, page, limit };
     // Text: cac lop can bang goi y (buildTextSearchPasses), lop sau chi
     // khi lop truoc 0 hit. Ban cu phrase -> token-AND -> non-strict 2/3
     // -> regex la qua de dai; ban nay luon du moi token trong 1 field.
@@ -3114,6 +3200,7 @@ async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit
         engine: 'elasticsearch',
         body: {
             success: true,
+            ...anchorMetadata(anchor, anchor.applied && hasKnownPreset(q.filter)),
             applied_presets: built.presetList,
             applied_industries: built.industryValues,
             applied_filters: {
@@ -3152,29 +3239,35 @@ async function runEsFullSearch({ esClient, index, adsCol, q, schema, page, limit
 // dieu kien preset). Tra null de fallback Mongo khi chua san sang/loi.
 function buildEsFilterStatsRequest(schema, opts) {
     const now = (opts && opts.now) || Date.now();
-    const fresh = { range: { last_seen: { gte: now - STALE_AD_MAX_AGE_MS } } };
+    const presetNow = (opts && typeof opts.presetNow === 'number') ? opts.presetNow : now;
+    // Badge + total filter-stats neo anchor khi stale (endpoint preset):
+    // badge khớp list preset global (cùng cổng tươi 45 ngày neo anchor,
+    // rank[0,1], rep; ngoài country/industry/status/text).
+    const fresh = { range: { last_seen: { gte: presetNow - STALE_AD_MAX_AGE_MS } } };
     const aggs = {};
     for (const name of ['new_ads', 'ready_to_scale', 'weekly_winner']) {
-        const filter = [...buildEsPresetConditions(name, {}, { useFlags: schema && schema.flags, now }),
+        const filter = [...buildEsPresetConditions(name, {}, { useFlags: schema && schema.flags, now, presetNow }),
             { terms: { creative_rank: [0, 1] } }];
         if (schema && schema.groupRep) filter.push({ term: { is_group_rep: true } });
         aggs[name] = { filter: { bool: { filter } } };
     }
     return { size: 0, track_total_hits: true, query: { bool: { filter: [fresh] } }, aggs };
 }
-async function runEsFilterStats({ esClient, index, schema }) {
+async function runEsFilterStats({ esClient, index, schema, adsCol, anchorInfo }) {
     const probe = await refreshEsFullProbe(esClient, index);
     if (!probe.ready) return null;
     try {
         const timeoutMs = esSearchTimeoutMs();
+        const anchor = anchorInfo || (adsCol ? await getDatasetAnchorInfo(adsCol) : resolvePresetAnchor(null, Date.now()));
         const resp = await esClient.search(
-            { index, timeout: `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ...buildEsFilterStatsRequest(schema, {}) },
+            { index, timeout: `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ...buildEsFilterStatsRequest(schema, { now: anchor.nowMs, presetNow: anchor.presetNowMs }) },
             { requestTimeout: timeoutMs + 2000, maxRetries: 0 });
         const total = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? 0);
         const presets = {};
         for (const name of ['new_ads', 'ready_to_scale', 'weekly_winner']) presets[name] = resp.aggregations?.[name]?.doc_count ?? 0;
         if (esSearchDebugEnabled()) console.log(JSON.stringify({ tag: 'es-filter-stats', total, presets, took_ms: resp.took }));
-        return { engine: 'elasticsearch', body: { success: true, data: { total, presets, defaults: FILTER_DEFAULTS, industries: INDUSTRIES, schema_fallback: { preset_flags: !schema.flags, industry_field: !schema.industry } } } };
+        const meta = anchorMetadata(anchor, anchor.applied);
+        return { engine: 'elasticsearch', body: { success: true, ...meta, data: { total, presets, ...meta, defaults: FILTER_DEFAULTS, industries: INDUSTRIES, schema_fallback: { preset_flags: !schema.flags, industry_field: !schema.industry } } } };
     } catch (e) {
         console.warn('[Search API] ES filter-stats loi/timeout, fallback Mongo:', e.message);
         return null;
@@ -3275,6 +3368,8 @@ function initSearchServer(dbInstance) {
             // đã có trên doc chưa — chưa có thì dùng fallback field gốc.
             const q = normalizeQueryParams(req.query);
             const schema = await refreshSchemaProbe(adsCol);
+            const anchorInfo = await getDatasetAnchorInfo(adsCol);
+            const searchNowMs = anchorInfo.nowMs;
             const dedupeOn = dedupeEnabled(q);
             const esDedupeAvailable = dedupeOn ? await refreshEsDedupeProbe(esClient) : false;
             let dedupeFallback = null; // 'schema' | 'mongo': dedupe bật nhưng chưa lọc được ở tầng đó
@@ -3328,7 +3423,7 @@ function initSearchServer(dbInstance) {
             // hop chua san sang/loi/shape khong ho tro -> toan bo duong Mongo
             // cu ben duoi chay nguyen ven.
             if (esFullSearchEnabled()) {
-                const esOut = await runEsFullSearch({ esClient, index: ELASTIC_INDEX, adsCol, q, schema, page, limit, keyword });
+                const esOut = await runEsFullSearch({ esClient, index: ELASTIC_INDEX, adsCol, q, schema, page, limit, keyword, anchorInfo });
                 if (esOut) {
                     if (esSearchDebugEnabled()) res.set('X-Search-Engine', esOut.engine);
                     return res.json(esOut.body);
@@ -3455,7 +3550,7 @@ function initSearchServer(dbInstance) {
             // last_seen trong 7 ngày (cùng quy tắc analyzer bản mới ghi).
             if (is_active !== undefined) {
                 const activeBool = parseActiveParam(is_active);
-                if (activeBool !== undefined) Object.assign(query, buildActiveCondition(activeBool));
+                if (activeBool !== undefined) Object.assign(query, buildActiveCondition(activeBool, searchNowMs));
             }
 
             if (date_from || date_to) {
@@ -3493,7 +3588,7 @@ function initSearchServer(dbInstance) {
 
             // 3. PRESET KIỂU MINEA + LỌC NGÀNH NGHỀ (kết hợp AND với mọi filter trên)
             const presetList = normalizePresetNames(filter);
-            const presetConds = buildPresetConditions(filter, q, { useFlags: schema.flags });
+            const presetConds = buildPresetConditions(filter, q, { useFlags: schema.flags, now: searchNowMs, presetNow: anchorInfo.presetNowMs });
             const industryCond = buildIndustryCondition(industry, schema);
             const industryValues = normalizeIndustryValues(industry);
             const andConds = [...presetConds];
@@ -3506,8 +3601,12 @@ function initSearchServer(dbInstance) {
             }
             // Ad chết cũ (last_seen > 45 ngày) là vô giá trị: ẩn khỏi
             // mọi list search + đếm (total khớp list). Dùng last_seen thay
-            // vì cờ is_active vì cờ có thể cũ.
-            andConds.push(buildFreshAdCondition());
+            // vì cờ is_active vì cờ có thể cũ. Preset đã biết: cổng 45
+            // ngày neo anchor khi stale (presetNow) để cohort preset
+            // không tự rỗng; normal search giữ now (total không đổi).
+            // Active ở trên theo now thật nên active+preset stale thì
+            // active thắng.
+            andConds.push(buildFreshAdCondition(hasKnownPreset(filter) ? anchorInfo.presetNowMs : searchNowMs));
             if (dedupeOn && esRank && !esDedupeAvailable && schema.groupRep) dedupeFallback = 'mongo';
             if (industryCond) andConds.push(industryCond);
             // Ẩn phim/giải trí (mặc định BẬT, xem hideEntertainmentEnabled).
@@ -3760,6 +3859,7 @@ function initSearchServer(dbInstance) {
             // đổi shape cũ (data/pagination giữ nguyên).
             return res.json({
                 success: true,
+                ...anchorMetadata(anchorInfo, anchorInfo.applied && hasKnownPreset(filter)),
                 applied_presets: presetList,
                 applied_industries: industryValues,
                 applied_filters: {
@@ -3806,22 +3906,24 @@ function initSearchServer(dbInstance) {
     app.get('/api/ads/filter-stats', async (req, res) => {
         try {
             const schema = await refreshSchemaProbe(adsCol);
+            const anchorInfo = await getDatasetAnchorInfo(adsCol);
             if (esFullSearchEnabled()) {
-                const esOut = await runEsFilterStats({ esClient, index: ELASTIC_INDEX, schema });
+                const esOut = await runEsFilterStats({ esClient, index: ELASTIC_INDEX, schema, adsCol, anchorInfo });
                 if (esOut) {
                     if (esSearchDebugEnabled()) res.set('X-Search-Engine', esOut.engine);
                     return res.json(esOut.body);
                 }
                 if (esSearchDebugEnabled()) res.set('X-Search-Engine', 'mongodb-fallback');
             }
-            // Total + badge preset chỉ đếm ad tươi (last_seen <= 45 ngày)
-            // để khớp với list đã ẩn ad chết cũ; total cũ dùng
+            // Total + badge preset chỉ đếm ad tươi (last_seen trong 45
+            // ngày tính từ presetNow: anchor khi stale, now khi tươi) để
+            // khớp list preset global; total cũ dùng
             // estimatedDocumentCount đếm cả ad chết nên lệch với list.
-            const freshCond = buildFreshAdCondition();
+            const freshCond = buildFreshAdCondition(anchorInfo.presetNowMs);
             const total = await adsCol.countDocuments(freshCond);
             const presets = {};
             for (const name of ['new_ads', 'ready_to_scale', 'weekly_winner']) {
-                const conds = buildPresetConditions(name, {}, { useFlags: schema.flags });
+                const conds = buildPresetConditions(name, {}, { useFlags: schema.flags, now: anchorInfo.nowMs, presetNow: anchorInfo.presetNowMs });
                 const countQuery = conds.length ? { $and: [...conds, freshCond] } : { ...freshCond };
                 // Badge khớp list đã ẩn phim: cùng điều kiện loại giải trí.
                 // (Total chung giữ nguyên — đếm nó không có index cover
@@ -3833,7 +3935,8 @@ function initSearchServer(dbInstance) {
                 if (schema.groupRep) countQuery.is_group_rep = true;
                 presets[name] = await adsCol.countDocuments(countQuery);
             }
-            return res.json({ success: true, data: { total, presets, defaults: FILTER_DEFAULTS, industries: INDUSTRIES, schema_fallback: { preset_flags: !schema.flags, industry_field: !schema.industry } } });
+            const meta = anchorMetadata(anchorInfo, anchorInfo.applied);
+            return res.json({ success: true, ...meta, data: { total, presets, ...meta, defaults: FILTER_DEFAULTS, industries: INDUSTRIES, schema_fallback: { preset_flags: !schema.flags, industry_field: !schema.industry } } });
         } catch (error) {
             return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
         }
@@ -4053,7 +4156,7 @@ function initSearchServer(dbInstance) {
     });
 }
 
-module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS, normalizeLevelWords, escapeWildcard, buildEsPresetConditions, buildEsCountryCondition, buildEsSearchFilters, buildEsSort, buildEsSearchRequest, buildStrictTextSearchQuery, buildNearTextSearchQuery, buildPrefixTextSearchQuery, buildTextSearchPasses, textQueryTokens, hasAccentSignal, EXACT_ACCENT_BOOST_MULTIPLIER, buildEsFilterStatsRequest, runEsFullSearch, runEsFilterStats, refreshEsFullProbe, resetEsFullProbe, esFullSearchEnabled, esMaxResultWindow, ELASTIC_SCHEMA_VERSION, ES_REQUIRED_FIELDS, SEARCH_PROJECTION };
+module.exports = { initSearchServer, buildPresetConditions, resolvePresetSort, resolveSearchSort, presetUsesFlag, productFirstEnabled, hideEntertainmentEnabled, buildHideEntertainmentCondition, buildHideGamblingCondition, FILTER_DEFAULTS, buildTextSearchQuery, buildPhraseSearchQuery, textSearchLimit, stripViDiacritics, INDUSTRIES, buildIndustryCondition, buildCountryCondition, buildDomainCondition, prefixRegex, escapeRegExp, lowerPrefixRange, normalizeQueryParams, normalizeCountryCodes, countryMatchValues, normalizeIndustryValues, normalizeSpendTiers, normalizeFunnelValues, parseActiveParam, buildActiveCondition, parseDateParam, normalizeSortField, normalizeSortOrder, normalizePresetNames, buildLevelCondition, buildScalingCondition, buildSpendCondition, buildIndustryTextCondition, refreshSchemaProbe, dedupeEnabled, buildSimilarTiers, buildSimilarCountQuery, fillSimilarAds, SIMILAR_TEXT_PREFIX_LEN, countSimilarTotal, pickVideoUrl, videoUrlFresh, refreshEsDedupeProbe, stripCountExistsConditions, countMediaUsage, buildFreshAdCondition, SCALING_HARD_MAX_RUN_DAYS, STALE_AD_MAX_AGE_DAYS, STALE_AD_MAX_AGE_MS, isArchiveIdInCount, isCountryAloneCount, isIndustryAloneCount, isOtherSpendCount, isOtherIndustryCount, isCountryNewAdsCount, isIndustrySpendCount, isCountryIndustrySpendCount, isCountryIndustryCount, isCountrySpendCount, isVietnamSpendCount, resolveCountOptions, countSearchTotal, COUNTRY_ALONE_COUNT_INDEX, INDUSTRY_ALONE_COUNT_INDEX, OTHER_SPEND_COUNT_INDEX, COUNTRY_NEW_ADS_COUNT_INDEX, INDUSTRY_SPEND_COUNT_INDEX, COUNTRY_INDUSTRY_COUNT_INDEX, COUNTRY_SPEND_COUNT_INDEX, SPEND_TIER_COUNT_INDEX, COUNTRY_SPEND_TIER_COUNT_INDEX, COUNTRY_INDUSTRY_COMPOUND_INDEX, hasNarrowingFilter, resolveCandidateFindHint, COUNT_MAX_TIME_MS, SEARCH_FIND_MAX_TIME_MS, normalizePageLimit, computeIsActive, refreshIsActive, stripExpiredVideoThumbs, shouldForceThumbnailForScalingSort, ACTIVE_WINDOW_MS, presetKeywordFirstPath, comboKeywordFirstPath, withIdsFilter, searchTextWithinCandidates, PRESET_KEYWORD_CANDIDATE_MAX, PRESET_KEYWORD_ES_CHUNK, startOfTodaySaigonMs, computeFreshness, getFreshness, resetFreshnessCache, FRESHNESS_CACHE_TTL_MS, FRESHNESS_COMPUTE_TIMEOUT_MS, FRESHNESS_NULL_TTL_MS, resolveSearchHint, numberParamOrNaN, RANK_FIRST_EXISTS_FIELDS, normalizeLevelWords, escapeWildcard, buildEsPresetConditions, buildEsCountryCondition, buildEsSearchFilters, buildEsSort, buildEsSearchRequest, buildStrictTextSearchQuery, buildNearTextSearchQuery, buildPrefixTextSearchQuery, buildTextSearchPasses, textQueryTokens, hasAccentSignal, EXACT_ACCENT_BOOST_MULTIPLIER, buildEsFilterStatsRequest, runEsFullSearch, runEsFilterStats, getDatasetAnchorInfo, resetDatasetAnchorCache, hasKnownPreset, refreshEsFullProbe, resetEsFullProbe, esFullSearchEnabled, esMaxResultWindow, ELASTIC_SCHEMA_VERSION, ES_REQUIRED_FIELDS, SEARCH_PROJECTION };
 
 // ===== CHẠY ĐỘC LẬP: node searchApi.js (server search thường trực, pm2) =====
 // Analyzer KHÔNG gọi initSearchServer nữa — server tự kết nối Mongo, retry
