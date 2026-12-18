@@ -1,5 +1,6 @@
 const { MongoClient } = require('mongodb');
 const { Client } = require('@elastic/elasticsearch');
+const { resolvePresetAnchor, computeDatasetAnchorMs } = require('./preset-anchor');
 
 process.removeAllListeners('warning');
 process.on('warning', (warning) => {
@@ -339,9 +340,9 @@ function calcBurst(history, window = 5) {
   return slice[slice.length - 1].c - slice[0].c;
 }
 
-function calcGrowthFallback(ad) {
+function calcGrowthFallback(ad, nowMs = Date.now()) {
   if (!ad.first_seen || !ad.seen_count) return 0;
-  const ageHours = (Date.now() - ad.first_seen) / (1000 * 3600);
+  const ageHours = (nowMs - ad.first_seen) / (1000 * 3600);
   if (ageHours <= 0) return 0;
   return ad.seen_count / ageHours;
 }
@@ -1187,8 +1188,17 @@ const PRESET_THRESHOLDS = {
 };
 
 // ===== CORE ANALYZE PROCESS =====
-function analyzeAllAdsGlobally(ads, globalMaps) {
-  const now = Date.now();
+// opts (18/12/2026, preset stale): { now, anchorMs } để test xác định
+// và FULL truyền anchor tính từ raw dataset trước khi flag. presetNow =
+// anchor khi dữ liệu stale >48h, ngược lại now (hành vi cũ). Mọi đại
+// lượng tuổi/recent nuôi score/trending/scaling + cờ preset tính theo
+// presetNow để cohort đóng băng tại anchor, không tự rỗng khi FULL
+// chạy lại lúc bot đã dừng. Riêng is_active/is_recently_seen/
+// recent_minutes giữ now THẬT: không giả danh "Đang chạy" khi stale.
+function analyzeAllAdsGlobally(ads, globalMaps, opts) {
+  const now = (opts && typeof opts.now === 'number') ? opts.now : Date.now();
+  const anchorInfo = resolvePresetAnchor(opts && opts.anchorMs, now);
+  const presetNow = anchorInfo.presetNowMs;
   // Có globalMaps (từ pass 1) thì dùng luôn — số liệu đúng toàn cục kể cả khi
   // xử lý theo batch. Không có thì tự đếm trong batch (hành vi cũ).
   const maps = globalMaps || emptyMaps();
@@ -1206,11 +1216,11 @@ function analyzeAllAdsGlobally(ads, globalMaps) {
     const archiveId = _rawArchiveId ? String(_rawArchiveId) : null; // ép String: doc cũ có ID dạng số, unique index vẫn cho lọt 2 doc cùng ID khác kiểu
     const detailSummary = summarizeDetailHistory(ad);
 
-    const startDateMs = (ad.start_date ? ad.start_date * 1000 : ad.first_seen) || now;
-    const durationDays = Math.max(1, (now - startDateMs) / (1000 * 3600 * 24));
+    const startDateMs = (ad.start_date ? ad.start_date * 1000 : ad.first_seen) || presetNow;
+    const durationDays = Math.max(1, (presetNow - startDateMs) / (1000 * 3600 * 24));
     // Tuổi thực (phân số) chỉ dùng cho ước tính spend: ad mới lên vài giờ
     // không bị làm tròn thành 1 ngày như durationDays (dùng cho score/preset).
-    const ageDaysRaw = (now - startDateMs) / (1000 * 3600 * 24);
+    const ageDaysRaw = (presetNow - startDateMs) / (1000 * 3600 * 24);
     // Duplicates: ưu tiên collation_count của Meta (nhóm creative do Meta gom),
     // fallback về đếm trùng text tuyệt đối, rồi seen_count.
     // GIẢ ĐỊNH: collation_count là kích thước nhóm TÍNH CẢ ad này.
@@ -1254,7 +1264,7 @@ function analyzeAllAdsGlobally(ads, globalMaps) {
     const delta = calcDelta(ad.growth_history);
     const smooth = calcSmoothDelta(ad.growth_history);
     const burst = calcBurst(ad.growth_history);
-    const fallback = calcGrowthFallback(ad);
+    const fallback = calcGrowthFallback(ad, presetNow);
 
     let scalingScore = 0;
     if (delta >= 1) scalingScore += 2;
@@ -1270,9 +1280,13 @@ function analyzeAllAdsGlobally(ads, globalMaps) {
     if (ad.seen_count > 3) scalingScore += 2;
     if (ad.seen_count > 6) scalingScore += 4;
 
-    const recentMinutes = (Date.now() - (ad.last_seen || now)) / (1000 * 60);
-    if (recentMinutes < 60) scalingScore += 3;
-    if (recentMinutes < 15) scalingScore += 5;
+    // recentMinutes THẬT (now) cho is_active/is_recently_seen bên dưới;
+    // điểm scaling dùng recent tại presetNow để không mất bonus recent
+    // chỉ vì FULL chạy lại sau khi dữ liệu đã dừng.
+    const recentMinutes = (now - (ad.last_seen || now)) / (1000 * 60);
+    const presetRecentMinutes = (presetNow - (ad.last_seen || presetNow)) / (1000 * 60);
+    if (presetRecentMinutes < 60) scalingScore += 3;
+    if (presetRecentMinutes < 15) scalingScore += 5;
 
     let trendingScore = 0;
     if (burst > 2) trendingScore += 5;
@@ -1305,7 +1319,10 @@ function analyzeAllAdsGlobally(ads, globalMaps) {
     // Cờ preset tính sẵn (xem PRESET_THRESHOLDS): API lọc theo 1 field
     // boolean có index thay vì $or + nhiều range → đếm/lọc nhanh.
     const durationRounded = Math.round(durationDays);
-    const seenWithinWeek = recentMinutes <= PRESET_THRESHOLDS.winner_max_seen_age_days * 24 * 60;
+    // Recency winner tại presetNow: last_seen >= presetNow - 14 ngày
+    // (tương đương presetRecentMinutes <= 14*24*60; last_seen thiếu thì
+    // presetRecentMinutes=0 như hành vi cũ recentMinutes với fallback now).
+    const seenWithinWeek = presetRecentMinutes <= PRESET_THRESHOLDS.winner_max_seen_age_days * 24 * 60;
     const isNewAd = durationRounded <= PRESET_THRESHOLDS.new_max_days;
     const isReadyToScale = runDaysRounded >= PRESET_THRESHOLDS.scale_min_days
       && runDaysRounded <= PRESET_THRESHOLDS.scale_max_days
@@ -2106,6 +2123,14 @@ async function main() {
       console.warn("⚠️ [DB Index] Lỗi tạo index, hệ thống vẫn tiếp tục hoạt động:", indexErr.message);
     }
 
+    // Dataset anchor từ RAW ads (nguồn của cờ preset) trước khi flag:
+    // cùng định nghĩa robust với searchApi (preset-anchor.js). Lỗi/null
+    // -> fallback now như cũ, FULL vẫn chạy. Log rõ để verify deploy.
+    const anchorNowMs = Date.now();
+    const datasetAnchorMs = await computeDatasetAnchorMs(rawAdsCol, anchorNowMs);
+    const anchorInfo = resolvePresetAnchor(datasetAnchorMs, anchorNowMs);
+    console.log(`[PresetAnchor] data_as_of=${datasetAnchorMs === null ? 'null' : new Date(datasetAnchorMs).toISOString()} stale_days=${anchorInfo.staleDays} preset_anchor_applied=${anchorInfo.applied} preset_now=${new Date(anchorInfo.presetNowMs).toISOString()}`);
+
     console.log("⚡ [Analyzer] Bắt đầu lượt quét FULL duy nhất...");
 
     // PASS 1: quét nhẹ 1 lượt để đếm toàn cục (chỉ 4 field, không giữ document)
@@ -2122,7 +2147,7 @@ async function main() {
     let totalProcessed = 0;
 
     const flushBatch = async () => {
-      const processedAds = analyzeAllAdsGlobally(batch, maps);
+      const processedAds = analyzeAllAdsGlobally(batch, maps, { now: Date.now(), anchorMs: datasetAnchorMs });
       await updateAdsCollection(analyzedAdsCol, processedAds);
       await syncToElasticsearch(esClient, processedAds);
       totalProcessed += batch.length;
@@ -2169,4 +2194,4 @@ if (require.main === module) {
 
 
 // Export de test: require() KHONG chay main nua (require.main guard o tren); chay truc tiep node analyzer.js thi nhu cu.
-module.exports = { buildElasticDoc, ELASTIC_INDEX_MAPPINGS, ELASTIC_SCHEMA_VERSION, planElasticMappingUpdate, searchThumbnailOk, domainSuffixesOf, syncToElasticsearch, ensureIndexExists, classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, repairGroupReps, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
+module.exports = { buildElasticDoc, ELASTIC_INDEX_MAPPINGS, ELASTIC_SCHEMA_VERSION, planElasticMappingUpdate, searchThumbnailOk, domainSuffixesOf, syncToElasticsearch, ensureIndexExists, classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, hasGamblingSign, isSpamCreative, hasCreditSign, hasServiceSign, SERVICE_BLOCKLIST, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, repairGroupReps, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, detectAdLanguage, inferCountryFromVietnamese, inferCountryFromSeaScript, inferCountryFromIndonesian, isOtherCountry, SPECIFIC_COUNTRY_CODES, hasBuySignal, BUY_SIGNAL_PATTERNS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE, calcGrowthFallback };
