@@ -23,6 +23,7 @@ const {
   SCAN_MEDIA_TYPES, SCAN_SPEND_TIERS, SCAN_SIGNALS, SCAN_SIGNAL_MODES,
   SCAN_SORT_FIELDS, SCAN_SORT_ORDERS, MAX_PAGE_DOMAIN_ITEMS,
   LANDING_CACHE_TTL_MS, limitsForPlan, publicLimits, quotaDate, ScanError,
+  DEFAULT_MIN_DUPLICATE, DUPLICATE_SEMANTICS, NEAR_PHRASE_SLOP, SCAN_CANDIDATE_CAP,
 } = require('./scan-config');
 const { validateCriteria, validateName, assertKnownKeys } = require('./scan-criteria');
 const { shouldRenotify } = require('./scan-text');
@@ -41,10 +42,25 @@ function pick(row, fields) {
   return Object.fromEntries(fields.map((f) => [f, row[f] === undefined ? null : row[f]]));
 }
 function publicSet(row) { return row ? pick(row, SET_FIELDS) : null; }
-function publicRun(row, results) {
+function publicRun(row, results, diagnostics) {
   if (!row) return null;
   const rest = pick(row, RUN_FIELDS);
+  // data_as_of = last_seen mới nhất trong kho lúc chạy (không cần migration).
+  rest.data_as_of = row.data_last_seen_max || null;
+  if (diagnostics !== undefined) rest.diagnostics = diagnostics;
   return results === undefined ? rest : { ...rest, results };
+}
+function withTimeout(promise, ms, label) {
+  let timer;
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  return Promise.race([
+    guarded,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(
+        new Error(`scan ${label} timeout`), { code: 'SCAN_OP_TIMEOUT' })), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 function createScanService({ store, engine, landingChecker = null, nowFn = Date.now, log = console }) {
@@ -68,6 +84,24 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
       },
       // Field nang cao vang mat = trung tinh. Spend/reach/score la uoc tinh
       // cua tool; active/last_seen chi la lan cuoi kho thay ad.
+      // Mặc định bộ mới + ngữ nghĩa nhãn (24/12/2026): duplicate = số bản
+      // sao cùng Page + creative; 1 = không yêu cầu nhân bản. Bộ cũ giữ
+      // nguyên min_duplicate đã lưu.
+      defaults: {
+        min_duplicate: DEFAULT_MIN_DUPLICATE, status: 'active', destination: 'all',
+        keyword_mode: 'any', physical_only: true,
+      },
+      duplicate_semantics: {
+        field: 'min_duplicate', meaning: DUPLICATE_SEMANTICS,
+        label: 'Số bản sao cùng Page + creative',
+        note: 'Đếm lại trong kho lúc quét; 1 = không yêu cầu nhân bản. Bộ đã tạo trước đây giữ nguyên ngưỡng đã lưu.',
+      },
+      keyword_match: {
+        exact_phrase_first: true, near_phrase_slop: NEAR_PHRASE_SLOP,
+        near_fallback_when_zero: true, same_field_only: true, accent_insensitive: true,
+        or_partial_tokens: false,
+      },
+      candidate_cap: SCAN_CANDIDATE_CAP,
       advanced_filters: {
         defaults: { media_type: 'all', signal_mode: 'any', sort_by: 'duplicates', sort_order: 'desc' },
         ranges: {
@@ -193,18 +227,19 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
    * delivery: 'manual' | 'telegram' | 'none' (scheduled không Telegram).
    * notifyHandler(notifyItems, items, marks) -> { sent }
    */
-  async function performRun({ set, run, trigger, limits, marks, persist = true, delivery, notifyHandler = null }) {
+  async function performRunInner({ set, run, trigger, limits, marks, persist = true, delivery, notifyHandler = null }) {
     const deliver = delivery || (trigger === 'manual' ? 'manual' : 'telegram');
     const criteria = validateCriteria(set.criteria, null);
     const dataMarks = marks || await engine.getDataMarks();
     let outcome;
     try {
-      outcome = await engine.run(criteria, { resultLimit: limits.results_per_run });
+      outcome = await engine.run(criteria, { resultLimit: limits.results_per_run, marks: dataMarks });
     } catch (raw) {
       const e = raw instanceof ScanError ? raw
         : new ScanError(503, 'SCAN_ENGINE_UNAVAILABLE', 'Dữ liệu quét đang lỗi, thử lại sau.');
       if (!(raw instanceof ScanError)) log.warn && log.warn('[Scan] Engine lỗi không lường:', String((raw && raw.message) || raw).slice(0, 200));
       if (persist && run) {
+        run.__scanFinishAttempted = true;
         await store.finishRun({
           run_id: run.id, status: 'failed', candidate_count: 0, result_count: 0,
           new_count: 0, renotified_count: 0, truncated: false,
@@ -243,7 +278,8 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
     if (deliver === 'telegram' && landingChecker && notifyItems.length) {
       const need = notifyItems.filter((i) => i.destination === 'landing' && i.landing_url && i.landing_status === 'not_checked').slice(0, 20);
       if (need.length) {
-        const map = await landingChecker.checkMany(need.map((i) => i.landing_url), 3).catch(() => new Map());
+        const map = await withTimeout(landingChecker.checkMany(need.map((i) => i.landing_url), 3), 20000, 'landing')
+          .catch(() => new Map());
         for (const item of need) {
           const r = map.get(item.landing_url);
           if (r) { item.landing_status = r.status; if (persist) await saveLanding(item.landing_url, r); }
@@ -253,7 +289,8 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
 
     let sent = false;
     if (notifyItems.length && notifyHandler) {
-      const res = await notifyHandler(notifyItems, items, dataMarks);
+      const res = await withTimeout(notifyHandler(notifyItems, items, dataMarks), 20000, 'notify')
+        .catch((e) => { log.warn && log.warn('[Scan] Notify lỗi/timeout:', String((e && e.message) || e).slice(0, 160)); return { sent: false }; });
       sent = !!(res && res.sent);
       if (sent) for (const i of notifyItems) i.last_notified_at = nowIso;
     }
@@ -281,25 +318,78 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
       }
     }
 
-    const summary = {
-      candidate_count: outcome.candidate_count, result_count: items.length,
+    const diagnostics = {
+      ...(outcome.diagnostics || {}),
+      candidate_count: outcome.candidate_count,
+      es_total: outcome.es_total == null ? null : outcome.es_total,
+      verified_count: outcome.verified_count == null ? items.length : outcome.verified_count,
+      truncated: outcome.truncated,
+      // Phân biệt rõ: result_count = số hiển thị lượt này; new/renotified/
+      // baseline/seen là phân loại chống trùng, không phải tổng kết quả.
+      result_count: items.length,
       new_count: items.filter((i) => i.state === 'new').length,
       renotified_count: items.filter((i) => i.state === 'renotified').length,
+      baseline_count: items.filter((i) => i.state === 'baseline').length,
+      seen_count: items.filter((i) => i.state === 'seen').length,
+      is_baseline: isBaseline,
+    };
+    const summary = {
+      candidate_count: outcome.candidate_count, result_count: items.length,
+      new_count: diagnostics.new_count,
+      renotified_count: diagnostics.renotified_count,
+      baseline_count: diagnostics.baseline_count,
+      seen_count: diagnostics.seen_count,
       truncated: outcome.truncated, is_baseline: isBaseline,
-      notify_items: notifyItems, sent, items, marks: dataMarks,
+      diagnostics,
+      notify_items: notifyItems, sent, items, marks: outcome.marks || dataMarks,
     };
     if (!persist) return summary;
 
+    run.__scanFinishAttempted = true;
     summary.run = await store.finishRun({
       run_id: run.id, status: 'succeeded',
       candidate_count: summary.candidate_count, result_count: summary.result_count,
       new_count: summary.new_count, renotified_count: summary.renotified_count,
       truncated: summary.truncated, error: null,
-      data_analyzed_at: dataMarks.analyzed_at, data_last_seen_max: dataMarks.last_seen_max,
+      data_analyzed_at: (outcome.marks || dataMarks).analyzed_at,
+      data_last_seen_max: (outcome.marks || dataMarks).last_seen_max,
       results: items, states,
       baseline_done_version: isBaseline ? set.criteria_version : null,
     });
     return summary;
+  }
+
+  /**
+   * Bọc performRunInner: BẤT KỲ lỗi nào sau khi run đã tạo (engine, đọc sổ,
+   * landing, notify, lưu kết quả) đều chốt run=failed thay vì kẹt running
+   * (trước đây chỉ lỗi engine mới cleanup; lỗi storage làm run treo và
+   * idempotency replay trả 202 mãi). Không ghi đè nếu finish đã được thử
+   * (response có thể mất sau khi DB đã commit).
+   */
+  async function performRun(args) {
+    try {
+      return await performRunInner(args);
+    } catch (raw) {
+      const e = raw instanceof ScanError ? raw
+        : new ScanError(500, 'INTERNAL_ERROR', 'Lần quét gặp lỗi hệ thống, thử lại sau.');
+      if (!(raw instanceof ScanError)) {
+        log.warn && log.warn('[Scan] performRun lỗi:', String((raw && raw.message) || raw).slice(0, 200));
+      }
+      const { run, persist = true, marks } = args || {};
+      if (persist && run && !run.__scanFinishAttempted) {
+        run.__scanFinishAttempted = true;
+        await withTimeout(store.finishRun({
+          run_id: run.id, status: 'failed', candidate_count: 0, result_count: 0,
+          new_count: 0, renotified_count: 0, truncated: false,
+          error: { code: e.code, message: e.message },
+          data_analyzed_at: marks ? marks.analyzed_at : null,
+          data_last_seen_max: marks ? marks.last_seen_max : null,
+          results: [], states: [], baseline_done_version: null,
+        }), 15000, 'finish_failed').catch(() => {});
+      }
+      if (run) e.details = { ...(e.details || {}), run_id: run.id };
+      throw e;
+    }
   }
 
   /** Trả { httpStatus, data:{run} } — 201 mới / 200 replay đã xong / 202 đang chạy. */
@@ -320,11 +410,32 @@ function createScanService({ store, engine, landingChecker = null, nowFn = Date.
     const run = started && started.run;
     if (!run) throw new ScanError(500, 'INTERNAL_ERROR', 'Không tạo được lần quét.');
     if (started.existing) {
+      // Run running quá 3 phút với trần quét cứng ~30s + storage có timeout
+      // là run chết (process restart/treo cũ): chốt failed để user quét lại
+      // bằng key mới, không trả 202 mãi. SQL cũng tự hết hạn ở 10 phút.
+      const startedMs = Date.parse(run.started_at || '');
+      if (run.status === 'running' && Number.isFinite(startedMs) && nowFn() - startedMs > 180000) {
+        const finished = await withTimeout(store.finishRun({
+          run_id: run.id, status: 'failed', candidate_count: 0, result_count: 0,
+          new_count: 0, renotified_count: 0, truncated: false,
+          error: { code: 'SCAN_TIMEOUT', message: 'Lần quét bị gián đoạn, hãy quét lại.' },
+          data_analyzed_at: run.data_analyzed_at || null,
+          data_last_seen_max: run.data_last_seen_max || null,
+          results: [], states: [], baseline_done_version: null,
+        }), 15000, 'finish_stale').catch(() => null);
+        if (finished) return { httpStatus: 200, data: { run: publicRun(finished, []) } };
+      }
       const results = run.status === 'succeeded' ? await store.getRunResults(run.id) : [];
       return { httpStatus: run.status === 'running' ? 202 : 200, data: { run: publicRun(run, results) } };
     }
     const summary = await performRun({ set, run, trigger: 'manual', limits });
-    return { httpStatus: 201, data: { run: publicRun(summary.run || run, summary.items) } };
+    return {
+      httpStatus: 201,
+      data: {
+        run: publicRun(summary.run || run, summary.items, summary.diagnostics),
+        diagnostics: summary.diagnostics,
+      },
+    };
   }
 
   return {

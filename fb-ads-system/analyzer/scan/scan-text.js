@@ -9,10 +9,13 @@
  *  - Không dấu/hoa thường/NFD như nhau: "Đồng giá" = "dong gia" = "ĐỒNG GIÁ".
  *    Đổi lại sai dấu cùng token sau folding vẫn khớp (cùng lựa chọn với search PR #80).
  *  - 1 token = nguyên token ("ao" không khớp "aodai"/"bao").
- *  - Không near/prefix/OR token.
+ *  - Không prefix/OR token. Near-phrase slop 2 CHỈ là fallback khi đúng cụm
+ *    cho 0 kết quả trong tập đã lọc (engine quyết định, 24/12/2026): mọi
+ *    token vẫn phải có mặt đúng thứ tự trong cùng 1 field, cách nhau tổng
+ *    cộng tối đa 2 token chen giữa.
  * ES match_phrase chỉ sinh ứng viên; hàm ở đây post-verify trên Mongo doc mới quyết định.
  */
-const { TEXT_FIELDS } = require('./scan-config');
+const { TEXT_FIELDS, NEAR_PHRASE_SLOP } = require('./scan-config');
 
 /** Gấp dấu: NFD bỏ dấu tổ hợp, đ/Đ -> d, lowercase. */
 function fold(s) {
@@ -56,6 +59,32 @@ function findPhraseInField(fieldValue, phraseTokens) {
   return null;
 }
 
+/** Near-phrase: mọi token đúng thứ tự trong 1 field, tổng token chen giữa <= slop. */
+function findNearPhraseInField(fieldValue, phraseTokens, slop = NEAR_PHRASE_SLOP) {
+  if (!phraseTokens.length) return null;
+  if (phraseTokens.length === 1 || slop <= 0) return findPhraseInField(fieldValue, phraseTokens);
+  const toks = tokenizeWithOffsets(fieldValue);
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].folded !== phraseTokens[0]) continue;
+    let pos = i;
+    let ok = true;
+    for (let j = 1; j < phraseTokens.length; j++) {
+      let found = -1;
+      // Token kế phải nằm trong ngân sách slop còn lại của cả cụm.
+      const maxPos = i + (phraseTokens.length - 1) + slop;
+      for (let k = pos + 1; k <= Math.min(maxPos, toks.length - 1); k++) {
+        if (toks[k].folded === phraseTokens[j]) { found = k; break; }
+      }
+      if (found < 0) { ok = false; break; }
+      pos = found;
+    }
+    if (ok && (pos - i) - (phraseTokens.length - 1) <= slop) {
+      return { start: toks[i].start, end: toks[pos].end };
+    }
+  }
+  return null;
+}
+
 function makeSnippet(fieldValue, hit, radius = 60) {
   const str = String(fieldValue || '');
   const from = Math.max(0, hit.start - radius);
@@ -71,7 +100,8 @@ function makeSnippet(fieldValue, hit, radius = 60) {
  *   các keyword khác nhau được ở field khác nhau).
  * - exclude: bất kỳ cụm loại trừ nào đúng cụm ở bất kỳ field nào trong 3 field => loại.
  */
-function verifyText(doc, criteria) {
+function verifyText(doc, criteria, mode = 'exact') {
+  const find = mode === 'near' ? findNearPhraseInField : findPhraseInField;
   for (const ex of criteria.exclude_keywords) {
     const toks = foldedTokens(ex);
     for (const f of TEXT_FIELDS) {
@@ -84,7 +114,7 @@ function verifyText(doc, criteria) {
     const toks = foldedTokens(kw);
     let hit = null;
     for (const f of TEXT_FIELDS) {
-      const h = findPhraseInField(doc[f], toks);
+      const h = find(doc[f], toks);
       if (h) { hit = { field: f, ...h }; break; }
     }
     if (hit) {
@@ -99,6 +129,7 @@ function verifyText(doc, criteria) {
     matched_keywords: matched,
     matched_field: first.field,
     matched_snippet: makeSnippet(doc[first.field], first),
+    match_mode: mode === 'near' ? 'near_phrase_slop2' : 'exact_phrase',
   };
 }
 
@@ -165,6 +196,6 @@ function shouldRenotify(referenceDuplicate, currentDuplicate) {
 }
 
 module.exports = {
-  fold, tokenizeWithOffsets, foldedTokens, findPhraseInField, makeSnippet,
+  fold, tokenizeWithOffsets, foldedTokens, findPhraseInField, findNearPhraseInField, makeSnippet,
   verifyText, classifyDestination, parseHttpUrl, shouldRenotify,
 };
