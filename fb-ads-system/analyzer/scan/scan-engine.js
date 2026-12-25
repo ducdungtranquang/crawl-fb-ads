@@ -1,14 +1,19 @@
 'use strict';
 /**
  * scan-engine.js — Engine quét RIÊNG cho bộ quét. KHÔNG gọi /api/ads/search,
- * KHÔNG dùng các lớp text near/prefix của search chung (PR #80), KHÔNG fallback
- * regex Mongo. ES lỗi/chưa sẵn sàng => lỗi thật (503 SCAN_ENGINE_UNAVAILABLE /
- * 504 SCAN_TIMEOUT theo CONTRACT §5), không phải 0 kết quả.
+ * KHÔNG dùng các lớp prefix của search chung (PR #80), KHÔNG fallback regex
+ * Mongo. ES lỗi/chưa sẵn sàng ngay từ đầu => lỗi thật (503/504), không phải
+ * 0 kết quả; lỗi/timeout GIỮA chừng khi đã có ứng viên/kết quả => trả phần
+ * đã quét được với truncated/partial + lý do, không treo (24/12/2026).
  *
  * Luồng: ES match_phrase đúng cụm từng field + filter số học (ứng viên, trần
  * SCAN_CANDIDATE_CAP) -> fetch Mongo theo ID -> post-verify toàn bộ (text một
  * field, ngày/status/spend/reach/scaling/rank/ngành/nước, destination) ->
- * đếm lại duplicate theo duplicate_group_key -> dedupe product_key -> sort.
+ * đếm lại duplicate theo duplicate_group_key (1 aggregate/lượt, có trần thời
+ * gian, lỗi thì fallback duplicate_group_size + báo partial) -> dedupe -> sort.
+ * Đúng cụm cho 0 kết quả trong tập đã lọc mới chạy thêm near-phrase slop 2
+ * cùng field/không dấu (không OR token). Dữ liệu stale >48h: cửa sổ
+ * seen/active neo vào data_as_of và diagnostics báo stale rõ ràng.
  *
  * deps tiêm tường minh: { esClient, index, adsCol, helpers, nowFn?, candidateCap? }
  * helpers từ searchApi: buildEsCountryCondition, countryMatchValues,
@@ -17,8 +22,10 @@
  */
 const {
   SCAN_CANDIDATE_CAP, SCAN_BATCH_SIZE, TEXT_FIELDS, PHYSICAL_EXCLUDED_INDUSTRIES, ScanError,
+  NEAR_PHRASE_SLOP, STALE_ANCHOR_AFTER_MS, DUPLICATE_SEMANTICS,
+  SCAN_OVERALL_TIMEOUT_MS, SCAN_ES_TIMEOUT_MS, SCAN_MONGO_TIMEOUT_MS, SCAN_PROBE_TIMEOUT_MS,
 } = require('./scan-config');
-const { verifyText, classifyDestination } = require('./scan-text');
+const { verifyText, classifyDestination, foldedTokens } = require('./scan-text');
 
 const DAY_MS = 86400000;
 const SPECIFIC = ['vn', 'th', 'kh', 'la', 'id'];
@@ -42,16 +49,38 @@ const ES_SORT_FIELDS = {
   last_seen: 'last_seen', start_date: 'start_date', run_days: 'duration_days',
 };
 
+function envMs(env, name, dflt, min, max) {
+  const n = Number(env && env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, n)) : dflt;
+}
 function esTimeoutMs(env = process.env) {
-  const n = Number(env.ES_SEARCH_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? n : 10000;
+  return envMs(env, 'ES_SEARCH_TIMEOUT_MS', SCAN_ES_TIMEOUT_MS, 500, 30000);
+}
+/** Race trần thời gian; promise thua cuộc bị nuốt rejection để không unhandled. */
+function withTimeout(promise, ms, label) {
+  let timer;
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  return Promise.race([
+    guarded,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error(`scan ${label} timeout after ${ms}ms`);
+        e.code = 'SCAN_OP_TIMEOUT';
+        reject(e);
+      }, Math.max(1, ms));
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+function isTimeoutErr(e) {
+  return !!e && (e.code === 'SCAN_OP_TIMEOUT' || /timeout|timed out|maxTimeMS/i.test(String(e.message || e)));
 }
 
-function phraseClause(keyword) {
+function phraseClause(keyword, slop = 0) {
   const kw = String(keyword).normalize('NFC').trim();
   return {
     bool: {
-      should: TEXT_FIELDS.map((f) => ({ match_phrase: { [f]: { query: kw, slop: 0 } } })),
+      should: TEXT_FIELDS.map((f) => ({ match_phrase: { [f]: { query: kw, slop } } })),
       minimum_should_match: 1,
     },
   };
@@ -102,14 +131,15 @@ function scanEsSort(criteria) {
 }
 
 /** Query ES ứng viên. now/industryField/schema truyền vào để test xác định. */
-function buildScanEsQuery(criteria, { now, industryField, schema, helpers }) {
+function buildScanEsQuery(criteria, { now, anchorNow, slop = 0, industryField, schema, helpers }) {
+  const anchor = anchorNow == null ? now : anchorNow; // stale: neo seen/active vào data_as_of
   const filters = [];
   const mustNot = [];
   const push = (c) => { if (c) filters.push(c); };
 
-  push({ range: { last_seen: { gte: now - helpers.STALE_AD_MAX_AGE_MS } } }); // tươi 45d, cứng
-  if (criteria.status === 'active') push({ range: { last_seen: { gte: now - helpers.ACTIVE_WINDOW_MS } } });
-  if (criteria.status === 'paused') push({ range: { last_seen: { lt: now - helpers.ACTIVE_WINDOW_MS } } });
+  push({ range: { last_seen: { gte: anchor - helpers.STALE_AD_MAX_AGE_MS } } }); // tươi 45d, cứng
+  if (criteria.status === 'active') push({ range: { last_seen: { gte: anchor - helpers.ACTIVE_WINDOW_MS } } });
+  if (criteria.status === 'paused') push({ range: { last_seen: { lt: anchor - helpers.ACTIVE_WINDOW_MS } } });
   push({ term: { is_group_rep: true } });
   push({ terms: { creative_rank: allowedRanks(criteria) } });
   push(rangeClause('duplicate_group_size', { gte: criteria.min_duplicate, lte: criteria.max_duplicate }));
@@ -121,8 +151,8 @@ function buildScanEsQuery(criteria, { now, industryField, schema, helpers }) {
   push(rangeClause('trending_score', { gte: criteria.min_trending, lte: criteria.max_trending }));
   if (criteria.last_seen_age_days_min != null || criteria.last_seen_age_days_max != null) {
     push(rangeClause('last_seen', {
-      gte: criteria.last_seen_age_days_max == null ? null : now - criteria.last_seen_age_days_max * DAY_MS,
-      lte: criteria.last_seen_age_days_min == null ? null : now - criteria.last_seen_age_days_min * DAY_MS,
+      gte: criteria.last_seen_age_days_max == null ? null : anchor - criteria.last_seen_age_days_max * DAY_MS,
+      lte: criteria.last_seen_age_days_min == null ? null : anchor - criteria.last_seen_age_days_min * DAY_MS,
     }));
   }
   if (criteria.ad_age_days_min != null || criteria.ad_age_days_max != null) {
@@ -162,7 +192,7 @@ function buildScanEsQuery(criteria, { now, industryField, schema, helpers }) {
   if (exclInd.length) mustNot.push({ terms: { [industryField]: exclInd } });
   for (const ex of criteria.exclude_keywords) mustNot.push(phraseClause(ex));
 
-  const kwClauses = criteria.keywords.map(phraseClause);
+  const kwClauses = criteria.keywords.map((kw) => phraseClause(kw, slop));
   const textQuery = criteria.keyword_mode === 'all'
     ? { bool: { must: kwClauses } }
     : { bool: { should: kwClauses, minimum_should_match: 1 } };
@@ -224,11 +254,11 @@ function signalsOf(doc) {
 }
 
 /** Verify mọi điều kiện trừ duplicate (đếm lại riêng) và text (verifyText). */
-function verifyDoc(doc, criteria, now, helpers) {
+function verifyDoc(doc, criteria, now, helpers, anchorNow = now) {
   if (!doc || doc.is_group_rep !== true) return false;
   const lastSeen = num(doc.last_seen);
-  if (lastSeen == null || lastSeen < now - helpers.STALE_AD_MAX_AGE_MS) return false;
-  const active = lastSeen >= now - helpers.ACTIVE_WINDOW_MS;
+  if (lastSeen == null || lastSeen < anchorNow - helpers.STALE_AD_MAX_AGE_MS) return false;
+  const active = lastSeen >= anchorNow - helpers.ACTIVE_WINDOW_MS;
   if (criteria.status === 'active' && !active) return false;
   if (criteria.status === 'paused' && active) return false;
   if (!allowedRanks(criteria).includes(doc.creative_rank)) return false;
@@ -254,7 +284,7 @@ function verifyDoc(doc, criteria, now, helpers) {
   // Chi Mongo, nhung chi tren ung vien trong tran 1000; truncated van bao ro.
   if (!check(doc.page_ads_count, criteria.page_ads_min ?? null, criteria.page_ads_max ?? null)) return false;
   if (!check(doc.domain_ads_count, criteria.domain_ads_min ?? null, criteria.domain_ads_max ?? null)) return false;
-  if (!check((now - lastSeen) / DAY_MS, criteria.last_seen_age_days_min ?? null, criteria.last_seen_age_days_max ?? null)) return false;
+  if (!check((anchorNow - lastSeen) / DAY_MS, criteria.last_seen_age_days_min ?? null, criteria.last_seen_age_days_max ?? null)) return false;
   if (criteria.ad_age_days_min != null || criteria.ad_age_days_max != null) {
     const started = startDateMs(doc.start_date);
     if (started == null || !check((now - started) / DAY_MS, criteria.ad_age_days_min ?? null, criteria.ad_age_days_max ?? null)) return false;
@@ -290,7 +320,7 @@ function ageDays(now, ms) {
   return ms == null ? null : Math.max(0, Math.round(((now - ms) / DAY_MS) * 10) / 10);
 }
 
-function toResultItem(doc, textHit, duplicateCount, destination, now, helpers) {
+function toResultItem(doc, textHit, duplicateCount, destination, now, helpers, anchorNow = now, dataStale = false) {
   const id = String(doc.ad_archive_id);
   const key = typeof doc.duplicate_group_key === 'string' && doc.duplicate_group_key
     ? doc.duplicate_group_key : null;
@@ -312,7 +342,11 @@ function toResultItem(doc, textHit, duplicateCount, destination, now, helpers) {
     duration_days: num(doc.duration_days),
     start_date: isoFromStartDate(doc.start_date),
     last_seen: isoFromMs(doc.last_seen),
-    status: num(doc.last_seen) >= now - helpers.ACTIVE_WINDOW_MS ? 'active' : 'paused',
+    // Khi stale, status tính theo data_as_of và status_basis nói rõ điều đó;
+    // không gọi thầm là "đang chạy" theo thời gian thật.
+    status: num(doc.last_seen) >= anchorNow - helpers.ACTIVE_WINDOW_MS ? 'active' : 'paused',
+    status_basis: dataStale ? 'data_as_of' : 'now',
+    active_as_of_data: num(doc.last_seen) >= anchorNow - helpers.ACTIVE_WINDOW_MS,
     destination,
     landing_status: 'not_checked',
     landing_url: typeof doc.link === 'string' && /^https?:\/\//i.test(doc.link.trim()) ? doc.link.trim() : null,
@@ -335,24 +369,28 @@ function toResultItem(doc, textHit, duplicateCount, destination, now, helpers) {
     country_inferred: typeof doc.country_inferred === 'boolean' ? doc.country_inferred : null,
     signals: signalsOf(doc),
     last_seen_age_days: ageDays(now, num(doc.last_seen)),
+    last_seen_age_days_as_of_data: ageDays(anchorNow, num(doc.last_seen)),
     ad_age_days: ageDays(now, startDateMs(doc.start_date)),
+    keyword_match_mode: textHit.match_mode || 'exact_phrase',
     matched_keywords: textHit.matched_keywords,
     matched_field: textHit.matched_field,
     matched_snippet: textHit.matched_snippet,
   };
 }
 
-async function fetchDocsByIds(adsCol, ids, helpers) {
+async function fetchDocsByIds(adsCol, ids, helpers, timeoutMs) {
   if (!ids.length) return [];
+  const budget = Math.max(100, Math.min(timeoutMs || SCAN_MONGO_TIMEOUT_MS,
+    helpers.SEARCH_FIND_MAX_TIME_MS || SCAN_MONGO_TIMEOUT_MS));
   const runFetch = (useHint) => {
     const cursor = adsCol.find({ ad_archive_id: { $in: ids } })
-      .project(SCAN_PROJECTION).maxTimeMS(helpers.SEARCH_FIND_MAX_TIME_MS || 20000);
+      .project(SCAN_PROJECTION).maxTimeMS(budget);
     if (useHint && typeof cursor.hint === 'function') cursor.hint('ad_archive_id_unique');
-    return cursor.toArray();
+    return withTimeout(cursor.toArray(), budget + 500, 'mongo_fetch');
   };
   let docs;
   try { docs = await runFetch(true); } catch (e) {
-    if (/maxTimeMS|timeout/i.test(String(e && e.message))) throw e;
+    if (isTimeoutErr(e)) throw e; // timeout không thử lại lần hai (trước đây nhân đôi thời gian chờ)
     docs = await runFetch(false);
   }
   const byId = new Map();
@@ -360,35 +398,93 @@ async function fetchDocsByIds(adsCol, ids, helpers) {
   return ids.map((id) => byId.get(id)).filter(Boolean); // giữ thứ tự ES, bỏ ID stale
 }
 
-async function recountDuplicates(adsCol, keys, helpers) {
+async function recountDuplicates(adsCol, keys, helpers, timeoutMs) {
   const counts = new Map();
   const uniq = [...new Set(keys.filter(Boolean))];
   if (!uniq.length) return counts;
-  const rows = await adsCol.aggregate([
+  const budget = Math.max(100, Math.min(timeoutMs || SCAN_MONGO_TIMEOUT_MS,
+    helpers.SEARCH_FIND_MAX_TIME_MS || SCAN_MONGO_TIMEOUT_MS));
+  const rows = await withTimeout(adsCol.aggregate([
     { $match: { duplicate_group_key: { $in: uniq } } },
     { $group: { _id: '$duplicate_group_key', n: { $sum: 1 } } },
-  ], { maxTimeMS: helpers.SEARCH_FIND_MAX_TIME_MS || 20000 }).toArray();
+  ], { maxTimeMS: budget }).toArray(), budget + 500, 'mongo_recount');
   for (const r of rows) counts.set(r._id, r.n);
   return counts;
 }
 
-/** Hai mốc dữ liệu: giờ FULL (max analyzed_at, qua cache freshness) + max(last_seen). */
-async function getDataMarks(adsCol, helpers, now) {
-  let analyzedAt = null;
-  let lastSeenMax = null;
-  try {
-    const fresh = await helpers.getFreshness(adsCol, now);
-    analyzedAt = fresh && typeof fresh.last_updated_at === 'number' ? fresh.last_updated_at : null;
-  } catch { /* mốc không rõ thì null, không bịa */ }
-  try {
-    const rows = await adsCol.find({}, { projection: { last_seen: 1 } })
-      .sort({ last_seen: -1 }).limit(1).maxTimeMS(5000).toArray();
-    lastSeenMax = rows && rows[0] && typeof rows[0].last_seen === 'number' ? rows[0].last_seen : null;
-  } catch { /* như trên */ }
+/** Chuẩn hóa mốc dữ liệu + stale/anchor. data_as_of = last_seen mới nhất. */
+function normalizeDataMarks(marks, now) {
+  const analyzedMs = marks && marks.analyzed_at ? Date.parse(marks.analyzed_at) : NaN;
+  const lastSeenMs = marks && marks.last_seen_max ? Date.parse(marks.last_seen_max) : NaN;
+  const hasLast = Number.isFinite(lastSeenMs);
+  const hasAnalyzed = Number.isFinite(analyzedMs);
+  const staleByLast = hasLast ? (now - lastSeenMs > STALE_ANCHOR_AFTER_MS) : null;
+  const stale = staleByLast !== null ? staleByLast
+    : (hasAnalyzed ? (now - analyzedMs > STALE_ANCHOR_AFTER_MS) : null);
   return {
+    analyzed_at: hasAnalyzed ? new Date(analyzedMs).toISOString() : null,
+    last_seen_max: hasLast ? new Date(lastSeenMs).toISOString() : null,
+    data_as_of: hasLast ? new Date(lastSeenMs).toISOString() : null,
+    data_stale: stale,
+    data_stale_days: hasLast ? Math.max(0, Math.round(((now - lastSeenMs) / DAY_MS) * 10) / 10) : null,
+    anchor_applied: staleByLast === true,
+    anchor_now: staleByLast === true ? lastSeenMs : now,
+  };
+}
+
+/** Hai mốc dữ liệu: giờ FULL (max analyzed_at, qua cache freshness) + max(last_seen). */
+async function getDataMarks(adsCol, helpers, now, budgetMs = 4000) {
+  const budget = Math.max(300, Math.min(5000, budgetMs));
+  const [analyzedAt, lastSeenMax] = await Promise.all([
+    (async () => {
+      try {
+        const fresh = await withTimeout(helpers.getFreshness(adsCol, now), budget, 'freshness');
+        return fresh && typeof fresh.last_updated_at === 'number' ? fresh.last_updated_at : null;
+      } catch { return null; }
+    })(),
+    (async () => {
+      try {
+        const rows = await withTimeout(adsCol.find({}, { projection: { last_seen: 1 } })
+          .sort({ last_seen: -1 }).limit(1).maxTimeMS(Math.max(200, budget - 500)).toArray(), budget, 'last_seen_max');
+        return rows && rows[0] && typeof rows[0].last_seen === 'number' ? rows[0].last_seen : null;
+      } catch { return null; }
+    })(),
+  ]);
+  return normalizeDataMarks({
     analyzed_at: analyzedAt == null ? null : new Date(analyzedAt).toISOString(),
     last_seen_max: lastSeenMax == null ? null : new Date(lastSeenMax).toISOString(),
-  };
+  }, now);
+}
+
+function buildHints(criteria, diag) {
+  const hints = [];
+  const add = (code, message) => hints.push({ code, message });
+  if (diag.truncated_reasons.includes('candidate_cap')) {
+    add('candidate_cap', `Đã xét trần ${diag.candidate_cap} ứng viên mà kho còn ${diag.es_total} ứng viên khớp bộ lọc; thu hẹp từ khóa/nước/ngành để xem đủ.`);
+  }
+  if (diag.truncated_reasons.includes('result_limit')) {
+    add('result_limit', `Kết quả đã verify (${diag.verified_count}) vượt trần ${diag.result_limit} kết quả/lượt của gói; danh sách bị cắt.`);
+  }
+  if (diag.partial) add('partial', 'Lần quét bị cắt giữa chừng (timeout/lỗi tạm thời); kết quả là phần đã quét được, quét lại có thể ra thêm.');
+  if (diag.data_stale) {
+    add('data_stale', `Dữ liệu trong kho mới nhất tới ${diag.data_as_of || 'không rõ'} (cũ hơn 48 giờ); trạng thái Đang chạy tính theo mốc dữ liệu đó, không phải thời gian thật.`);
+  }
+  if (diag.verified_count === 0) {
+    if (criteria.min_duplicate > 1) add('min_duplicate', `Đang đòi nhân bản >= ${criteria.min_duplicate} (cùng Page + creative); hạ xuống 1 để xem cả ad chưa nhân bản.`);
+    if (criteria.status === 'active') add('status_active', 'Đang chỉ lấy ad thấy trong 7 ngày gần nhất theo mốc dữ liệu; thử trạng thái Tất cả.');
+    if (criteria.run_days_min != null && criteria.run_days_max != null) {
+      add('run_days', `Cửa sổ ngày chạy ${criteria.run_days_min}-${criteria.run_days_max} ngày khá hẹp; nới rộng hoặc bỏ giới hạn.`);
+    }
+    if (criteria.physical_only) add('physical_only', 'Đang bật Chỉ sản phẩm vật lý; tắt để gồm cả dịch vụ/nội dung.');
+    if (criteria.countries.length) add('countries', 'Đang giới hạn quốc gia; bỏ chọn nước để quét toàn kho.');
+    if (diag.near_fallback_applied) add('keyword_near_zero', 'Đã thử cả cụm gần nhau (cách tối đa 2 từ, cùng một trường) mà vẫn 0; thử từ khóa ngắn hơn/khác.');
+    else if (criteria.keywords.some((k) => foldedTokens(k).length >= 2)) {
+      add('keyword_exact_zero', 'Không có ad chứa đúng cụm từ khóa trong tập đã lọc.');
+    }
+  } else if (diag.keyword_match_mode === 'near_phrase_slop2') {
+    add('keyword_near', 'Đúng cụm cho 0 kết quả nên đã nới sang cụm gần nhau (cách tối đa 2 từ, cùng một trường, không dấu).');
+  }
+  return hints;
 }
 
 function compareResults(a, b, criteria) {
@@ -411,84 +507,184 @@ function compareResults(a, b, criteria) {
 }
 
 function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, candidateCap, env = process.env }) {
-  const cap = candidateCap || SCAN_CANDIDATE_CAP; // 1000 mọi gói (CONTRACT §7); candidateCap chỉ để test
+  const cap = candidateCap || SCAN_CANDIDATE_CAP; // 1000 mọi gói; candidateCap chỉ để test
 
-  async function run(criteria, { resultLimit }) {
+  async function run(criteria, { resultLimit, marks: givenMarks } = {}) {
     const now = nowFn(); // MỘT mốc now cho cả lần quét
-    const probe = await helpers.refreshEsFullProbe(esClient, index);
+    const startedAt = Date.now();
+    const overallMs = envMs(env, 'SCAN_TIMEOUT_MS', SCAN_OVERALL_TIMEOUT_MS, 500, 120000);
+    const remaining = () => overallMs - (Date.now() - startedAt);
+
+    const probe = await withTimeout(helpers.refreshEsFullProbe(esClient, index),
+      Math.min(SCAN_PROBE_TIMEOUT_MS, Math.max(500, remaining())), 'es_probe').catch((e) => {
+      if (isTimeoutErr(e)) throw new ScanError(504, 'SCAN_TIMEOUT', 'Dữ liệu tìm kiếm phản hồi quá lâu, thử lại sau.');
+      throw e;
+    });
     if (!probe || !probe.ready) {
       console.warn('[Scan] ES chưa sẵn sàng:', (probe && probe.reason) || 'unknown');
       throw new ScanError(503, 'SCAN_ENGINE_UNAVAILABLE', 'Dữ liệu tìm kiếm chưa sẵn sàng, thử lại sau.');
     }
-    const schema = await helpers.refreshSchemaProbe(adsCol);
-    const built = buildScanEsQuery(criteria, { now, industryField: probe.industryField, schema, helpers });
-    const timeoutMs = esTimeoutMs(env);
-    const startedAt = Date.now();
-    const overallMs = Number(env.SCAN_TIMEOUT_MS) > 0 ? Number(env.SCAN_TIMEOUT_MS) : 30000;
+    const [schema, marks] = await Promise.all([
+      withTimeout(helpers.refreshSchemaProbe(adsCol),
+        Math.min(SCAN_PROBE_TIMEOUT_MS, Math.max(500, remaining())), 'schema_probe'),
+      givenMarks ? Promise.resolve(normalizeDataMarks(givenMarks, now))
+        : getDataMarks(adsCol, helpers, now, Math.min(4000, Math.max(500, remaining() / 3))),
+    ]);
+    const anchorNow = marks.anchor_now;
+    const dataStale = marks.data_stale === true;
 
-    const byProduct = new Map();
-    let examined = 0;
-    let esTotal = 0;
-    let from = 0;
-    while (examined < cap) {
-      if (Date.now() - startedAt > overallMs) {
-        throw new ScanError(504, 'SCAN_TIMEOUT', 'Quét quá lâu, thử lại hoặc thu hẹp tiêu chí.');
-      }
-      const size = Math.min(SCAN_BATCH_SIZE, cap - examined);
-      let resp;
-      try {
-        resp = await esClient.search(
-          { index, timeout: `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, from, size, ...built },
-          { requestTimeout: timeoutMs + 2000, maxRetries: 0 }
-        );
-      } catch (e) {
-        const msg = String((e && e.message) || e);
-        if (/timeout|timed out/i.test(msg)) throw new ScanError(504, 'SCAN_TIMEOUT', 'Dữ liệu tìm kiếm phản hồi quá lâu, thử lại sau.');
-        console.warn('[Scan] ES lỗi:', msg.slice(0, 200));
-        throw new ScanError(503, 'SCAN_ENGINE_UNAVAILABLE', 'Dữ liệu tìm kiếm đang lỗi, thử lại sau.');
-      }
-      const hits = (resp.hits && resp.hits.hits) || [];
-      esTotal = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? hits.length);
-      if (!hits.length) break;
-      examined += hits.length;
-      from += hits.length;
+    async function runPass(slop) {
+      const built = buildScanEsQuery(criteria, {
+        now, anchorNow, slop, industryField: probe.industryField, schema, helpers,
+      });
+      const pendingAll = [];
+      const partialReasons = [];
+      let examined = 0;
+      let esTotal = 0;
+      let from = 0;
+      while (examined < cap) {
+        if (remaining() <= 0) {
+          if (examined > 0 || pendingAll.length) { partialReasons.push('timeout'); break; }
+          throw new ScanError(504, 'SCAN_TIMEOUT', 'Quét quá lâu, thử lại hoặc thu hẹp tiêu chí.');
+        }
+        const size = Math.min(SCAN_BATCH_SIZE, cap - examined);
+        const esBudget = Math.max(200, Math.min(esTimeoutMs(env), remaining()));
+        let resp;
+        try {
+          resp = await withTimeout(esClient.search(
+            { index, timeout: `${Math.max(1, Math.ceil(esBudget / 1000))}s`, from, size, ...built },
+            { requestTimeout: esBudget + 1000, maxRetries: 0 }
+          ), esBudget + 1500, 'es_search');
+        } catch (e) {
+          if (examined > 0 || pendingAll.length) {
+            partialReasons.push(isTimeoutErr(e) ? 'timeout' : 'engine_error');
+            break;
+          }
+          if (isTimeoutErr(e)) throw new ScanError(504, 'SCAN_TIMEOUT', 'Dữ liệu tìm kiếm phản hồi quá lâu, thử lại sau.');
+          console.warn('[Scan] ES lỗi:', String((e && e.message) || e).slice(0, 200));
+          throw new ScanError(503, 'SCAN_ENGINE_UNAVAILABLE', 'Dữ liệu tìm kiếm đang lỗi, thử lại sau.');
+        }
+        const hits = (resp.hits && resp.hits.hits) || [];
+        esTotal = typeof resp.hits?.total === 'number' ? resp.hits.total : (resp.hits?.total?.value ?? hits.length);
+        if (!hits.length) break;
+        examined += hits.length;
+        from += hits.length;
 
-      const ids = hits.map((h) => String((h._source && h._source.ad_archive_id) || h._id)).filter(Boolean);
-      const docs = await fetchDocsByIds(adsCol, ids, helpers);
-      if (helpers.stripExpiredVideoThumbs) helpers.stripExpiredVideoThumbs(docs);
-
-      const pending = [];
-      for (const doc of docs) {
-        if (!verifyDoc(doc, criteria, now, helpers)) continue;
-        const textHit = verifyText(doc, criteria);
-        if (!textHit) continue;
-        const destination = classifyDestination(doc);
-        if (criteria.destination !== 'all' && destination !== criteria.destination) continue;
-        pending.push({ doc, textHit, destination });
+        const ids = hits.map((h) => String((h._source && h._source.ad_archive_id) || h._id)).filter(Boolean);
+        let docs;
+        try {
+          docs = await fetchDocsByIds(adsCol, ids, helpers,
+            Math.min(envMs(env, 'SCAN_MONGO_TIMEOUT_MS', SCAN_MONGO_TIMEOUT_MS, 200, 30000), Math.max(200, remaining())));
+        } catch (e) {
+          if (pendingAll.length) { partialReasons.push(isTimeoutErr(e) ? 'timeout' : 'mongo_error'); break; }
+          if (isTimeoutErr(e)) throw new ScanError(504, 'SCAN_TIMEOUT', 'Kho quảng cáo phản hồi quá lâu, thử lại hoặc thu hẹp tiêu chí.');
+          console.warn('[Scan] Mongo lỗi:', String((e && e.message) || e).slice(0, 200));
+          throw new ScanError(503, 'SCAN_ENGINE_UNAVAILABLE', 'Kho quảng cáo đang lỗi, thử lại sau.');
+        }
+        if (helpers.stripExpiredVideoThumbs) helpers.stripExpiredVideoThumbs(docs);
+        for (const doc of docs) {
+          if (!verifyDoc(doc, criteria, now, helpers, anchorNow)) continue;
+          const textHit = verifyText(doc, criteria, slop > 0 ? 'near' : 'exact');
+          if (!textHit) continue;
+          const destination = classifyDestination(doc);
+          if (criteria.destination !== 'all' && destination !== criteria.destination) continue;
+          pendingAll.push({ doc, textHit, destination });
+        }
+        if (from >= esTotal) break;
       }
-      const counts = await recountDuplicates(adsCol, pending.map((p) => p.doc.duplicate_group_key), helpers);
-      for (const p of pending) {
+
+      // Đếm lại duplicate MỘT lần cho cả lượt (trước đây mỗi batch 1 aggregate
+      // không trần riêng: bộ rộng 5 batch x aggregate quét kho = treo).
+      let counts = null;
+      let duplicateCountSource = 'recount';
+      if (pendingAll.length) {
+        try {
+          counts = await recountDuplicates(adsCol, pendingAll.map((p) => p.doc.duplicate_group_key), helpers,
+            Math.min(envMs(env, 'SCAN_MONGO_TIMEOUT_MS', SCAN_MONGO_TIMEOUT_MS, 200, 30000), Math.max(200, remaining())));
+        } catch (e) {
+          counts = null;
+          duplicateCountSource = 'analyzer_fallback';
+          partialReasons.push('duplicate_recount_fallback');
+          console.warn('[Scan] Đếm lại duplicate lỗi, dùng duplicate_group_size:', String((e && e.message) || e).slice(0, 160));
+        }
+      }
+      const byProduct = new Map();
+      for (const p of pendingAll) {
         const key = typeof p.doc.duplicate_group_key === 'string' && p.doc.duplicate_group_key
           ? p.doc.duplicate_group_key : null;
-        const dup = key ? (counts.get(key) || 0) : 1;
-        if (dup < criteria.min_duplicate) continue; // lọc LẠI theo số đếm thật
+        const dup = !key ? 1
+          : counts ? (counts.get(key) || 0)
+            : (num(p.doc.duplicate_group_size) || 1);
+        if (dup < criteria.min_duplicate) continue; // lọc LẠI theo số đếm thật/fallback
         if (criteria.max_duplicate != null && dup > criteria.max_duplicate) continue;
-        const item = toResultItem(p.doc, p.textHit, dup, p.destination, now, helpers);
+        const item = toResultItem(p.doc, p.textHit, dup, p.destination, now, helpers, anchorNow, dataStale);
+        item.duplicate_count_source = duplicateCountSource;
         const prev = byProduct.get(item.product_key);
         if (!prev || String(item.last_seen) > String(prev.last_seen)) byProduct.set(item.product_key, item);
       }
-      if (from >= esTotal) break;
+      return { byProduct, examined, esTotal, partialReasons, duplicateCountSource };
     }
 
-    // CONTRACT §7: chạm trần ứng viên HOẶC kết quả đã verify vượt results_per_run.
-    const truncatedCandidates = esTotal > examined;
-    const results = [...byProduct.values()].sort((a, b) => compareResults(a, b, criteria));
+    let pass = await runPass(0);
+    const exactVerified = pass.byProduct.size;
+    const exactCandidate = pass.examined;
+    const exactEsTotal = pass.esTotal;
+    let keywordMatchMode = 'exact_phrase';
+    let nearApplied = false;
+    const canNear = criteria.keywords.some((k) => foldedTokens(k).length >= 2);
+    if (exactVerified === 0 && canNear && remaining() > 1000) {
+      nearApplied = true;
+      try {
+        pass = await runPass(NEAR_PHRASE_SLOP);
+        keywordMatchMode = 'near_phrase_slop2';
+      } catch (e) {
+        // Lượt đúng cụm đã xong (0 kết quả): near lỗi/timeout không biến
+        // thành INTERNAL_ERROR/treo, trả 0 + partial + lý do.
+        pass = { ...pass, partialReasons: [...pass.partialReasons, isTimeoutErr(e) || e.code === 'SCAN_TIMEOUT' ? 'timeout' : 'engine_error'] };
+        keywordMatchMode = 'near_phrase_slop2';
+      }
+    }
+
+    const resultsAll = [...pass.byProduct.values()].sort((a, b) => compareResults(a, b, criteria));
+    const truncatedReasons = [];
+    if (pass.esTotal > pass.examined) truncatedReasons.push('candidate_cap');
+    if (resultLimit && resultsAll.length > resultLimit) truncatedReasons.push('result_limit');
+    for (const r of pass.partialReasons) if (!truncatedReasons.includes(r)) truncatedReasons.push(r);
+    const diag = {
+      candidate_count: pass.examined,
+      candidate_cap: cap,
+      es_total: pass.esTotal,
+      exact_candidate_count: exactCandidate,
+      exact_es_total: exactEsTotal,
+      exact_verified_count: exactVerified,
+      verified_count: resultsAll.length,
+      result_limit: resultLimit || null,
+      truncated: truncatedReasons.length > 0,
+      truncated_reasons: truncatedReasons,
+      partial: pass.partialReasons.length > 0,
+      partial_reasons: pass.partialReasons,
+      keyword_match_mode: keywordMatchMode,
+      near_fallback_applied: nearApplied,
+      near_phrase_slop: nearApplied ? NEAR_PHRASE_SLOP : null,
+      duplicate_semantics: DUPLICATE_SEMANTICS,
+      duplicate_count_source: pass.duplicateCountSource,
+      data_as_of: marks.data_as_of,
+      data_analyzed_at: marks.analyzed_at,
+      data_stale: marks.data_stale,
+      data_stale_days: marks.data_stale_days,
+      anchor_applied: marks.anchor_applied,
+      status_basis: dataStale ? 'data_as_of' : 'now',
+      elapsed_ms: Date.now() - startedAt,
+    };
+    diag.hints = buildHints(criteria, diag);
     return {
-      results: resultLimit ? results.slice(0, resultLimit) : results,
-      verified_count: results.length,
-      candidate_count: examined,
-      es_total: esTotal,
-      truncated: truncatedCandidates || (resultLimit ? results.length > resultLimit : false),
+      results: resultLimit ? resultsAll.slice(0, resultLimit) : resultsAll,
+      verified_count: resultsAll.length,
+      candidate_count: pass.examined,
+      es_total: pass.esTotal,
+      truncated: diag.truncated,
+      diagnostics: diag,
+      marks,
       now,
     };
   }
@@ -498,6 +694,7 @@ function createScanEngine({ esClient, index, adsCol, helpers, nowFn = Date.now, 
 
 module.exports = {
   createScanEngine, buildScanEsQuery, verifyDoc, toResultItem, getDataMarks,
+  normalizeDataMarks, buildHints, withTimeout,
   compareResults, mediaTypeOf, signalsOf,
   SCAN_PROJECTION, DAY_MS,
 };

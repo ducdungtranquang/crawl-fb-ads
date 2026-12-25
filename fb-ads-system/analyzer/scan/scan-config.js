@@ -14,6 +14,26 @@ const SCAN_LIMITS = {
 // Trần ứng viên ES xét trong 1 lần quét. Chạm trần mà còn ứng viên => truncated=true.
 const SCAN_CANDIDATE_CAP = 1000;
 const SCAN_BATCH_SIZE = 200;
+// Nới lỏng 24/12/2026 (Bryan duyệt): bộ MỚI / criteria thiếu min_duplicate
+// mặc định 1 (= không yêu cầu nhân bản). Bộ cũ đã lưu min_duplicate tường
+// minh trong JSONB nên không bị đổi ngầm.
+const DEFAULT_MIN_DUPLICATE = 1;
+// duplicate = số bản sao cùng Page + creative (duplicate_group_key), đếm lại
+// trong kho lúc quét; không phải số lần crawl thấy ad.
+const DUPLICATE_SEMANTICS = 'same_page_creative_copies';
+// Keyword: đúng cụm trước; 0 kết quả trong tập đã lọc mới nới near-phrase
+// slop 2 cùng field, không dấu. Không OR token rời.
+const NEAR_PHRASE_SLOP = 2;
+// Dữ liệu cũ hơn 48 giờ: neo cửa sổ seen/active vào data_as_of (last_seen
+// mới nhất trong kho) thay vì now thật, và báo stale rõ ràng.
+const STALE_ANCHOR_AFTER_MS = 48 * 3600 * 1000;
+// Trần thời gian cứng mọi khâu (trước đây Supabase/Mongo/aggregate không trần
+// riêng nên bộ rộng treo 10-15 phút rồi INTERNAL_ERROR, run kẹt running).
+const SCAN_OVERALL_TIMEOUT_MS = 30000;
+const SCAN_ES_TIMEOUT_MS = 8000;
+const SCAN_MONGO_TIMEOUT_MS = 8000;
+const SCAN_SUPABASE_TIMEOUT_MS = 10000;
+const SCAN_PROBE_TIMEOUT_MS = 5000;
 const SCAN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 
 const SCAN_COUNTRIES = ['VN', 'TH', 'LA', 'KH', 'ID', 'OTHER'];
@@ -82,6 +102,9 @@ class ScanError extends Error {
 
 module.exports = {
   SCAN_LIMITS, SCAN_CANDIDATE_CAP, SCAN_BATCH_SIZE, SCAN_TIMEZONE,
+  DEFAULT_MIN_DUPLICATE, DUPLICATE_SEMANTICS, NEAR_PHRASE_SLOP,
+  STALE_ANCHOR_AFTER_MS, SCAN_OVERALL_TIMEOUT_MS, SCAN_ES_TIMEOUT_MS,
+  SCAN_MONGO_TIMEOUT_MS, SCAN_SUPABASE_TIMEOUT_MS, SCAN_PROBE_TIMEOUT_MS,
   SCAN_COUNTRIES, SCAN_INDUSTRIES, PHYSICAL_EXCLUDED_INDUSTRIES,
   KEYWORD_MODES, SCAN_STATUSES, SCAN_DESTINATIONS, TEXT_FIELDS,
   SCAN_MEDIA_TYPES, SCAN_SPEND_TIERS, SCAN_SIGNALS, SCAN_SIGNAL_MODES,

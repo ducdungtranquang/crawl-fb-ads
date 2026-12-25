@@ -11,7 +11,7 @@
  * Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (thiếu => scan tắt với lỗi
  * cấu hình rõ ràng, không default bí mật).
  */
-const { ScanError } = require('./scan-config');
+const { ScanError, SCAN_SUPABASE_TIMEOUT_MS } = require('./scan-config');
 
 // RPC trả {error:{code,...details}} cho lỗi nghiệp vụ (không raise) để details
 // limit/used/run_id/date đi nguyên vẹn tới API theo CONTRACT §5.
@@ -38,26 +38,49 @@ function mapSupabaseError(status, text) {
   return new ScanError(500, 'INTERNAL_ERROR', 'Lưu trữ bộ quét đang lỗi, thử lại sau.');
 }
 
-function createSupabaseRest({ supabaseUrl, serviceRoleKey, fetchFn = fetch }) {
+function createSupabaseRest({ supabaseUrl, serviceRoleKey, fetchFn = fetch, timeoutMs }) {
   const base = String(supabaseUrl).replace(/\/+$/, '');
+  const budget = Number(timeoutMs) > 0 ? Number(timeoutMs)
+    : (Number(process.env.SCAN_SUPABASE_TIMEOUT_MS) > 0
+      ? Math.min(60000, Number(process.env.SCAN_SUPABASE_TIMEOUT_MS)) : SCAN_SUPABASE_TIMEOUT_MS);
   async function request(method, path, body, extraHeaders) {
+    // Trần thời gian cứng: trước đây fetch Supabase không timeout, một kết
+    // nối treo làm Quét ngay treo 10-15 phút và run kẹt running.
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), budget) : null;
     let res;
+    let text;
     try {
-      res = await fetchFn(`${base}${path}`, {
-        method,
-        headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
-          'Content-Type': 'application/json',
-          ...(extraHeaders || {}),
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
+      const work = (async () => {
+        const r = await fetchFn(`${base}${path}`, {
+          method,
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            'Content-Type': 'application/json',
+            ...(extraHeaders || {}),
+          },
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        return { r, t: await r.text().catch(() => '') };
+      })();
+      work.catch(() => {});
+      let raceTimer;
+      const out = await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          raceTimer = setTimeout(
+            () => reject(Object.assign(new Error('supabase timeout'), { code: 'SCAN_OP_TIMEOUT' })), budget + 500);
+        }),
+      ]).finally(() => clearTimeout(raceTimer));
+      res = out.r; text = out.t;
     } catch (e) {
-      console.error('[Scan] Không gọi được Supabase:', String((e && e.message) || e).slice(0, 200));
-      throw new ScanError(500, 'INTERNAL_ERROR', 'Không gọi được lưu trữ bộ quét.');
-    }
-    const text = await res.text().catch(() => '');
+      const timedOut = e && (e.code === 'SCAN_OP_TIMEOUT' || e.name === 'AbortError');
+      console.error('[Scan] Không gọi được Supabase:', timedOut ? `timeout ${budget}ms` : String((e && e.message) || e).slice(0, 200));
+      throw new ScanError(timedOut ? 504 : 500, timedOut ? 'SCAN_TIMEOUT' : 'INTERNAL_ERROR',
+        timedOut ? 'Lưu trữ bộ quét phản hồi quá lâu, thử lại sau.' : 'Không gọi được lưu trữ bộ quét.');
+    } finally { if (timer) clearTimeout(timer); }
     if (!res.ok) throw mapSupabaseError(res.status, text);
     let data = null;
     if (text) { try { data = JSON.parse(text); } catch { data = null; } }
@@ -72,9 +95,9 @@ const enc = encodeURIComponent;
 const SET_COLS = 'id,user_id,name,criteria,criteria_version,telegram_enabled,is_active,baseline_version,baseline_done_version,created_at,updated_at,last_run_at,last_run_status';
 const RUN_COLS = 'id,scan_set_id,user_id,trigger,status,criteria_version,criteria_snapshot,data_analyzed_at,data_last_seen_max,candidate_count,result_count,new_count,renotified_count,truncated,error,started_at,finished_at';
 
-function createScanStore({ supabaseUrl, serviceRoleKey, fetchFn } = {}) {
+function createScanStore({ supabaseUrl, serviceRoleKey, fetchFn, timeoutMs } = {}) {
   if (!supabaseUrl || !serviceRoleKey) return null;
-  const sb = createSupabaseRest({ supabaseUrl, serviceRoleKey, fetchFn });
+  const sb = createSupabaseRest({ supabaseUrl, serviceRoleKey, fetchFn, timeoutMs });
   const get = async (path) => (await sb.request('GET', path)).data || [];
   const rpc = async (name, args) => unwrapRpc((await sb.request('POST', `/rest/v1/rpc/${name}`, args)).data);
 

@@ -8,7 +8,7 @@ const {
   SCAN_COUNTRIES, SCAN_INDUSTRIES, KEYWORD_MODES, SCAN_STATUSES, SCAN_DESTINATIONS,
   SCAN_MEDIA_TYPES, SCAN_SPEND_TIERS, SCAN_SIGNALS, SCAN_SIGNAL_MODES,
   SCAN_SORT_FIELDS, SCAN_SORT_ORDERS, MAX_PAGE_DOMAIN_ITEMS,
-  MAX_NAME_LEN, MAX_KEYWORD_LEN, ScanError,
+  MAX_NAME_LEN, MAX_KEYWORD_LEN, DEFAULT_MIN_DUPLICATE, ScanError,
 } = require('./scan-config');
 const { foldedTokens } = require('./scan-text');
 
@@ -164,8 +164,11 @@ function validateCriteria(raw, limits) {
     // Sort để JSON canonical: SQL so jsonb <> để quyết định bump criteria_version.
     countries: enumList(raw.countries, 'countries', SCAN_COUNTRIES, errors, true).sort(),
     industries: enumList(raw.industries, 'industries', SCAN_INDUSTRIES, errors, false).sort(),
+    // Mặc định 1 cho bộ mới/criteria thiếu field (24/12/2026). Bộ cũ đã lưu
+    // giá trị tường minh (vd 3) nên đọc lại để chạy vẫn giữ nguyên ngưỡng cũ.
     min_duplicate: raw.min_duplicate === undefined || raw.min_duplicate === null
-      ? 3 : (intOrNull(raw.min_duplicate, 'min_duplicate', 1, 1000, errors) ?? 3),
+      ? DEFAULT_MIN_DUPLICATE
+      : (intOrNull(raw.min_duplicate, 'min_duplicate', 1, 1000, errors) ?? DEFAULT_MIN_DUPLICATE),
     run_days_min: intOrNull(raw.run_days_min, 'run_days_min', 1, 365, errors),
     run_days_max: intOrNull(raw.run_days_max, 'run_days_max', 1, 365, errors),
     status: enumOrDefault(raw.status, 'status', SCAN_STATUSES, 'active', errors),
