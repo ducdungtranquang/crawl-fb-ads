@@ -146,12 +146,12 @@ async function processThumbnail(ad, adsCol, r2Deps = {}) {
     const res = await adsCol.updateOne(
       {
         ad_archive_id: ad.ad_archive_id,
-        source: 'user_agent',
+        source: { $in: ['user_agent', 'demand_crawler'] },
         $or: [{ thumbnail_r2: null }, { thumbnail_r2: { $exists: false } }],
       },
       { $set: { thumbnail_r2: thumb.thumbnail_r2, thumbnail_local: thumb.thumbnail_local } },
     );
-    // Doc đã có thumbnail / không phải doc user_agent → không ghi đè.
+    // Doc đã có thumbnail / không phải doc user_agent hoặc demand_crawler → không ghi đè.
     if (res && res.matchedCount === 0) return null;
   }
   return thumb;
