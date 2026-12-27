@@ -64,6 +64,38 @@ test('multilingual weak signals need two groups', () => {
   expectEntertainment({ page_name: '短剧精选', text: '爱情短剧，继续观看下一集', link: 'https://example.com/3' });
 });
 
+test('audit OTHER missed platforms, URLs and app packages are entertainment', () => {
+  // Mẫu sót thật trong audit OTHER 27/12 (31/129 sau PR #89).
+  for (const ad of [
+    { ad_archive_id: '1002075706047619', page_name: 'Read romance novels-1', text: 'A young occult heir meets twelve sentinels.', link: 'https://page.taponland.com/h5-book-share-custom14.html?id=1' },
+    { ad_archive_id: '1010561741913078', page_name: 'NS-xh-Shtzz03', text: '血袋令嬢', link: 'https://fb.h5short.com/netshort-h5-landing-page/abc.html' },
+    { ad_archive_id: '1043296898214715', page_name: 'NS-zy001', text: 'Betrayal Before Christmas', link: 'https://fb.netshort.com/netshort-h5-landing-page/abc.html' },
+    { ad_archive_id: '1108596655529086', page_name: 'Ns-tinxi-3', text: '打開看視頻', link: 'https://fb.likeshort.com/netshort-h5-landing-page/abc.html' },
+    { ad_archive_id: '1037250942796748', page_name: 'Emily King', text: 'The Flame Kingdom secret surfaces.', link: 'https://reelvory.com/series/abc/1' },
+    { ad_archive_id: '1123815180670316', page_name: 'Ns-MediaQh-12', text: "The Mafia Queen's Mute Husband", link: 'https://reelhush.net/episode/123' },
+    { ad_archive_id: '1108952288823818', page_name: 'Alone time-19', text: 'Forced to marry a mafia Don.', link: 'https://page.joyreadland.com/h5-book-share-custom15.html?id=1' },
+    { ad_archive_id: '1150165144511484', page_name: 'DramaFlash-1', text: 'She flees to her parents.', link: 'https://page.joyreels.com/h5-book-share-custom15.html?id=1' },
+    { ad_archive_id: '1050088934810240', page_name: 'Last Stand Stories', text: 'The Wolf King rolls over for belly rubs.', link: 'https://dynamic.bestnovelapp.com/noah-ssg/wn/1+facebook+shortplay' },
+    { ad_archive_id: '1165879876290561', page_name: 'Moboreels yla', text: 'Her husband returns after five years.', link: 'https://eng.bestreels.com/facebook-abc.html' },
+    { ad_archive_id: '1024452163583560', page_name: 'Silent Story Vault', text: 'A handyman marries a CEO.', link: 'https://wgwtech.com/market/goodreels/t18/18' },
+    { ad_archive_id: '1144481895078928', page_name: '97-DramaPro-Ee', text: 'She stood me up for ten Christmases.', link: 'https://sea-mkt.yueyouxs.com/overseas/enPlaylet.html?chapterId=1' },
+    { ad_archive_id: '1434747338733556', page_name: 'Charming stories', text: '', link: 'https://sea-flarenovel.tjfanyue.com/read?bookid=123' },
+    { page_name: 'Random', text: '', link: 'https://fb.dramabox.com/watch/1' },
+    { page_name: 'Random', text: '', link: 'https://page.joydramaland.com/h5-book-share.html?id=1' },
+    { page_name: 'Random', text: '', link: 'https://website.novelbinger.com/book/1' },
+    { page_name: 'Random', text: '', link: 'https://example.com/read?novel_id=1' },
+    { page_name: 'Random', text: '', link: 'https://example.com/read?story_id=1' },
+    { page_name: 'Random', text: '', link: 'https://example.com/watch?episode_id=1' },
+    { page_name: 'Random', text: '', link: 'https://example.com/channel/drama/1' },
+    { ad_archive_id: '1030831892940274', page_name: 'Supper Idou', text: 'My husband confessed he loved another woman.', link: 'https://play.google.com/store/apps/details?id=com.toonshort.drama' },
+    { ad_archive_id: '1036866542250433', page_name: 'Niotribfortbi', text: 'Love stories, betrayal, revenge. Download now!', link: 'https://play.google.com/store/apps/details?id=com.shortstory.velareels.pro' },
+    { ad_archive_id: '1064882399990272', page_name: 'Reeldrama1', text: '', link: 'http://play.google.com/store/apps/details?id=com.newleaf.app.android.victor' },
+    { page_name: 'Random', text: '', link: 'https://play.google.com/store/apps/details?id=com.storymatrix.lite' },
+    { page_name: 'Random', text: '', link: 'https://play.google.com/store/apps/details?id=com.example.novelromance' },
+    { page_name: 'Random', text: '', link: 'https://apps.apple.com/app/mini-drama/id123' },
+  ]) expectEntertainment(ad);
+});
+
 test('product counterexamples are not hidden', () => {
   expectNotShortDrama({
     page_name: 'Camera Store', headline: 'Máy quay phim 4K cho cảnh quay chuyên nghiệp',
@@ -84,6 +116,34 @@ test('product counterexamples are not hidden', () => {
     page_name: 'Điện Máy', headline: 'TV Full HD xem phim cực nét',
     text: 'Tivi 55 inch giá chỉ 8.990.000đ, khuyến mãi freeship',
     cta: 'Shop Now', link: 'https://dienmay.example.com/tv',
+  }, 'ECOM');
+  // Audit false positives: advertorial kể chuyện vẫn là sản phẩm/dịch vụ.
+  expectNotShortDrama({
+    page_name: 'Fern Memoir', text: 'Grab your Wizz Voyager Forex Card today or apply online. Travel smarter with a multi-currency card.',
+    link: 'https://s02.whsgat.buzz/6h0l36',
+  }, 'LEADGEN');
+  expectNotShortDrama({
+    page_name: 'Fall Prevention Tips', text: 'I am 75. I was a Rockette for thirty-eight years and finally tell what the women hid backstage.',
+    link: 'http://offers.hike-footwear.com/l/li05',
+  }, 'LEADGEN');
+  expectNotShortDrama({
+    page_name: 'Urban Rattan Furniture', text: 'Customize your dream umbrella with Roman flaps, tassels and macramé.',
+    link: 'http://instagram.com/urbanrattanfurniture',
+  });
+  expectNotShortDrama({
+    page_name: 'Healthy Kitchen Hacks', text: 'In 1962, a food chemist dropped rinsed fruit into charged water.',
+    link: 'https://go.getpurepod.com/cf/r/abc',
+  }, 'LEADGEN');
+  // App Store không bị chặn toàn bộ; chỉ package truyện/phim mới bắt.
+  expectNotShortDrama({
+    page_name: 'Shop App', text: 'Mua sắm online, giao hàng nhanh', cta: 'Install Now',
+    link: 'https://play.google.com/store/apps/details?id=com.shopee.vn',
+  });
+  // URL /series/ của sản phẩm thật vẫn được product rescue.
+  expectNotShortDrama({
+    page_name: 'Furniture Store', headline: 'Sofa series mới',
+    text: 'Sofa giá chỉ 9.990.000đ, giảm giá freeship COD', cta: 'Shop Now',
+    link: 'https://furniture.example.com/series/sofa-2026',
   }, 'ECOM');
 });
 

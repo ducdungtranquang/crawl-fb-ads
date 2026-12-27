@@ -485,10 +485,29 @@ function hasMovieSign(text) {
 const SHORT_DRAMA_PLATFORM_TOKENS = [
   'cdnovel', 'readshort', 'reelshort', 'blinkdrama', 'dramawave',
   'shortreels', 'addictive dramas', 'addictivedramas',
+  // Audit OTHER 27/12: cac nen tang nay chiem phan lon 31/129 ad sot sau
+  // PR #89 (NetShort/H5Short/LikeShort/Joy*/Reel*/DramaBox...). Token du
+  // dac hieu de bat domain/page/link; product rescue ben duoi van uu tien.
+  'netshort', 'h5short', 'likeshort', 'taponland', 'joyreadland',
+  'joyreels', 'joydramaland', 'bestnovelapp', 'reelvory', 'reelhush',
+  'bestreels', 'dramabox', 'storymatrix', 'novelbinger', 'flarenovel',
+  'joyshort', 'dramapeak', 'reelnowtv', 'honeytvs', 'shortvflix',
+  'listencurve', 'wepbook', 'novelreadingstation', 'pomelonovel',
+  'moonplaye', 'goodreels', 'reeldrama', 'toonshort', 'velareels',
 ];
 const SHORT_DRAMA_URL_SIGNALS = [
   'book_id=', 'chapter_id=', 'booksadvpage', '/drama/', '/dramas/',
   '/short-drama', '/shortdrama', 'short_drama', 'drama_id=',
+  'h5-book', 'book-share', 'netshort-h5', '/series/', '/episode/',
+  '/episodes/', 'bookid=', 'chapterid=', 'novel_id=', 'story_id=',
+  'episode_id=', 'shortplay', 'channel/drama',
+];
+// Play Store/App Store chi xet package/app slug, khong chan toan bo store:
+// app san pham/game/tien ich van qua, app truyen/phim ngan thi entertainment.
+const SHORT_DRAMA_APP_PACKAGE_TOKENS = [
+  'shortdrama', 'shortstory', 'minidrama', 'dramabox', 'reelshort',
+  'netshort', 'storymatrix', 'novelbinger', 'flarenovel', 'toonshort',
+  'velareels', 'comnewleafappandroidvictor',
 ];
 // Dấu hiệu đa ngữ Bryan chốt 13/11 (drama/love/phim/film/scene VI/EN/ZH).
 // Đây là tín hiệu yếu: cần >= 2 nhóm khác nhau và không có bằng chứng
@@ -528,6 +547,13 @@ function detectShortDramaEntertainment(ad, funnel) {
   const compactHaystack = compactSignalText(domain + ' ' + page + ' ' + link);
   if (SHORT_DRAMA_PLATFORM_TOKENS.some((t) => compactHaystack.includes(compactSignalText(t)))) return true;
   if (SHORT_DRAMA_URL_SIGNALS.some((t) => link.includes(t))) return true;
+  const isAppStoreLink = /(?:play\.google\.com|apps\.apple\.com|itunes\.apple\.com)/.test(link);
+  if (isAppStoreLink) {
+    const compactLink = compactSignalText(link);
+    if (SHORT_DRAMA_APP_PACKAGE_TOKENS.some((t) => compactLink.includes(t))) return true;
+    if (compactLink.includes('novel')
+      && ['drama', 'story', 'romance'].some((t) => compactLink.includes(t))) return true;
+  }
   const text = normalize((ad.text || '') + ' ' + (ad.headline || '') + ' ' + (ad.description || '') + ' ' + page) || '';
   const groupsHit = SHORT_DRAMA_TEXT_GROUPS.filter((group) =>
     group.some((t) => t.length <= 2 ? text.includes(t) : containsWholeWord(text, t))).length;
