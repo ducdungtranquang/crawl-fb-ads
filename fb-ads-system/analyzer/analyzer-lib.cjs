@@ -269,6 +269,66 @@ function containsWholeWord(text, phrase) {
   return new RegExp(`(^|[^\\p{L}\\p{N}])${esc}($|[^\\p{L}\\p{N}])`, 'u').test(text);
 }
 
+
+// ===== PHIM/TRUYỆN NGẮN AI: TÍN HIỆU DOMAIN/LINK/PAGE =====
+// Ba ad production 27/12 (cdnovel/readshort/reelshort) lọt hide_entertainment
+// vì classifier cũ chỉ nhìn text/headline: text truyện tiếng Anh không có
+// token phim/drama, page dùng tên người ngẫu nhiên, ad đầu còn rỗng text.
+// Tín hiệu nền tảng/link dưới đây là bằng chứng mạnh; chỉ nhường khi ad có
+// bằng chứng bán sản phẩm thật rõ (CTA mua + giá/COD/khuyến mãi, hoặc funnel
+// ECOM/DROPSHIP kèm giá) để không ẩn nhầm merch/sản phẩm nhắc film/drama.
+const SHORT_DRAMA_PLATFORM_TOKENS = [
+  'cdnovel', 'readshort', 'reelshort', 'blinkdrama', 'dramawave',
+  'shortreels', 'addictive dramas', 'addictivedramas',
+];
+const SHORT_DRAMA_URL_SIGNALS = [
+  'book_id=', 'chapter_id=', 'booksadvpage', '/drama/', '/dramas/',
+  '/short-drama', '/shortdrama', 'short_drama', 'drama_id=',
+];
+// Dấu hiệu đa ngữ Bryan chốt 13/11 (drama/love/phim/film/scene VI/EN/ZH).
+// Đây là tín hiệu yếu: cần >= 2 nhóm khác nhau và không có bằng chứng
+// sản phẩm mạnh mới kết luận, tránh ẩn máy quay phim/áo love/trang trí scene.
+const SHORT_DRAMA_TEXT_GROUPS = [
+  ['phim', 'film', 'movie', 'movies', 'cinema', '电影', '短剧', '电视剧'],
+  ['drama', 'dramas', 'kịch', '剧', '剧情'],
+  ['truyện', 'novel', 'chapter', 'episode', 'tập phim', 'chương', '小说', '章节'],
+  ['love story', 'romance', 'ngôn tình', 'tình yêu', '爱情', '恋爱'],
+  ['scene', 'cảnh phim', 'phân cảnh', '场景'],
+  ['watch now', 'xem ngay', 'đọc ngay', 'read now', 'continue watching', '继续观看'],
+];
+const STRONG_PRODUCT_CTAS = ['shop now', 'mua ngay', 'đặt hàng', 'order now', 'buy now', 'add to cart', 'thêm vào giỏ'];
+const STRONG_PRODUCT_TOKENS = ['cod', 'freeship', 'miễn phí vận chuyển', 'giảm giá', '% off', 'flash sale', 'mua 1 tặng 1', 'khuyến mãi', 'giao hàng', 'đặt hàng'];
+const PRICE_SIGNAL_RE = /(?:[$€£¥₫]|\b(?:usd|vnd|vnđ|k|nghìn|triệu)\b)\s*\d|\d[\d.,]*\s*(?:[$€£¥₫]|\b(?:usd|vnd|vnđ|k|nghìn|triệu)\b)/iu;
+
+function compactSignalText(value) {
+  return stripDiacritics(String(value || '')).toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+function hasStrongProductEvidence(ad, funnel) {
+  const text = normalize((ad.text || '') + ' ' + (ad.headline || '') + ' ' + (ad.description || '')) || '';
+  const cta = String(ad.cta || '').toLowerCase().trim();
+  const hasShopCta = STRONG_PRODUCT_CTAS.some((c) => cta === c || cta.includes(c));
+  const hasProductToken = STRONG_PRODUCT_TOKENS.some((t) => text.includes(t));
+  const hasPrice = PRICE_SIGNAL_RE.test(text);
+  return (hasShopCta && (hasPrice || hasProductToken))
+    || ((funnel === 'ECOM' || funnel === 'DROPSHIP') && hasPrice && hasProductToken);
+}
+function detectShortDramaEntertainment(ad, funnel) {
+  if (!ad || hasStrongProductEvidence(ad, funnel)) return false;
+  const rawLink = String(ad.link || ad.landing_url || ad.destination_url || '');
+  let decodedLink = rawLink;
+  try { decodedLink = decodeURIComponent(rawLink); } catch {}
+  const link = decodedLink.toLowerCase();
+  const domain = String(ad.domain || extractDomain(rawLink) || '').toLowerCase();
+  const page = normalize(ad.page_name || '') || '';
+  const compactHaystack = compactSignalText(domain + ' ' + page + ' ' + link);
+  if (SHORT_DRAMA_PLATFORM_TOKENS.some((t) => compactHaystack.includes(compactSignalText(t)))) return true;
+  if (SHORT_DRAMA_URL_SIGNALS.some((t) => link.includes(t))) return true;
+  const text = normalize((ad.text || '') + ' ' + (ad.headline || '') + ' ' + (ad.description || '') + ' ' + page) || '';
+  const groupsHit = SHORT_DRAMA_TEXT_GROUPS.filter((group) =>
+    group.some((t) => t.length <= 2 ? text.includes(t) : containsWholeWord(text, t))).length;
+  return groupsHit >= 2;
+}
+
 // Veto trước khi chấm điểm (PR #18):
 // - Ad tuyển dụng không phải ad sản phẩm (không có ngành "việc làm"):
 //   "tuyển dụng nhân viên spa" bị gán Làm đẹp chỉ vì chữ "spa".
@@ -281,6 +341,7 @@ const LIVESTOCK_WORDS = ['heo', 'lợn', 'gà', 'vịt', 'trâu', 'bò', 'dê', 
 //   cảnh sức khỏe/cơ thể.
 const HEALTH_CONTEXT_WORDS = ['sức khỏe', 'cơ thể', 'massage', 'thư giãn', 'làm đẹp', 'giảm cân'];
 function classifyIndustry(ad) {
+  if (detectShortDramaEntertainment(ad)) return 'entertainment';
   const fullText = normalize((ad.text || '') + ' ' + (ad.headline || ''));
   // Strip URL + SĐT trước: "điện thoại: (0277) 6501 424" ở cuối ad ghế
   // massage từng kéo cả ad sang electronics.
@@ -340,6 +401,7 @@ function classifyCreativeKind(ad, funnel) {
   const hasDomain = Boolean(extractDomain(ad.link));
   const hasShopCta = SHOP_CTAS.some((c) => cta === c || cta.includes(c));
   const hasProductToken = PRODUCT_TOKENS.some((t) => fullText.includes(t));
+  if (detectShortDramaEntertainment(ad, funnel)) return 'entertainment';
   if (hasShopCta || funnel === 'ECOM' || funnel === 'DROPSHIP' || (hasDomain && hasProductToken)) {
     return 'product';
   }
@@ -363,9 +425,9 @@ const PRESET_PRIORITY_INDUSTRIES = new Set(['beauty_health', 'fashion', 'home_li
 const PRESET_DEPRIORITIZED_INDUSTRIES = new Set(['entertainment', 'gambling']);
 
 function presetPriority(industry, creativeKind) {
+  if (creativeKind === 'entertainment') return 2;
   if (PRESET_PRIORITY_INDUSTRIES.has(industry)) return 0;
   if (PRESET_DEPRIORITIZED_INDUSTRIES.has(industry)) return 2;
-  if (creativeKind === 'entertainment') return 2;
   return 1;
 }
 
@@ -1453,4 +1515,4 @@ async function main() {
 
 
 // Export để test (không đổi hành vi chạy standalone: main() đã chạy ở trên).
-module.exports = { classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, inferCountryFromVietnamese, accumulateProductStats, flushProductsCollection, productTitleFor, computeProductScore, buildDailyWinners, normalizeLandingUrl, productKeyFor, dailyWinnersDateString, writeDailyWinnersSnapshot, EXCLUDED_PRODUCT_DOMAINS, isExcludedProductDomain, excludedProductDomainRegex, DAILY_WINNERS_LIMIT, PRODUCT_ACTIVE_WINDOW_MS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
+module.exports = { detectShortDramaEntertainment, hasStrongProductEvidence, classifyIndustry, INDUSTRY_CATEGORIES, PRESET_THRESHOLDS, classifyCreativeKind, CREATIVE_KINDS, presetPriority, PRESET_PRIORITY_INDUSTRIES, groupKeyFor, canonicalGroupText, stripUrlsAndPhones, GROUP_TEXT_PREFIX_LEN, accumulateGroupMap, selectGroupInfo, analyzeAllAdsGlobally, canonicalizeCountryValue, isGenericCreativeText, stripDiacritics, estimateSpendAndReach, SPEND_MODEL_CAPS, inferCountryFromVietnamese, accumulateProductStats, flushProductsCollection, productTitleFor, computeProductScore, buildDailyWinners, normalizeLandingUrl, productKeyFor, dailyWinnersDateString, writeDailyWinnersSnapshot, EXCLUDED_PRODUCT_DOMAINS, isExcludedProductDomain, excludedProductDomainRegex, DAILY_WINNERS_LIMIT, PRODUCT_ACTIVE_WINDOW_MS, mediaItemUrl, mediaKey, mediaKeys, cappedScalingScore, scalingLevelFor, SCALING_HARD_MAX_RUN_DAYS, SCALING_HARD_MAX_SCORE };
