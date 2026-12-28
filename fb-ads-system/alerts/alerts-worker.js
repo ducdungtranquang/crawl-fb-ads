@@ -49,7 +49,7 @@ const PLAN_SOURCE = 'user_profiles';
 
 // ---------- Hằng số phân tầng / giới hạn (v1 đã chốt) ----------
 const PLAN_UNLIMITED_FOLLOWS = 5; // Unlimited: tối đa 5 theo dõi (FE cũng chặn lúc tạo; worker chặn lại)
-const MAX_MSGS_PER_USER = 10; // tối đa tin/user/lần chạy (Ultra: tối đa 9 tin ad + 1 digest)
+const MAX_MSGS_PER_USER = 10; // trần an toàn tin/user/lần chạy
 const MAX_ADS_PER_DIGEST = 10; // tối đa ad liệt kê trong 1 tin digest
 const MAX_MATCHES_PER_FOLLOW = 50; // tối đa ad giữ lại cho 1 follow (mới nhất trước)
 const MAX_WINDOW_DOCS = 200000; // tối đa doc Mongo đọc trong 1 cửa watermark
@@ -148,7 +148,6 @@ function createSupabaseClient({ supabaseUrl, serviceRoleKey, fetchFn = fetch }) 
 // ---------------------------------------------------------------------------
 function normalizePlan(raw) {
   const v = String(raw || '').trim().toLowerCase();
-  if (v === 'ultra') return 'ultra';
   if (v === 'unlimited' || v === 'business' || v === 'company' || v === 'personal') return 'unlimited';
   return 'free';
 }
@@ -399,35 +398,11 @@ function buildDigestMessage(groups, totalMatched) {
   return truncateMsg(lines.join('\n'));
 }
 
-/** Digest tóm tắt (Ultra): ad chi tiết đã gửi riêng từng tin, đây chỉ tóm tắt. */
-function buildSummaryMessage(groups, totalMatched, sentDetailCount) {
-  const lines = [
-    `📬 Tóm tắt: ${totalMatched} ad mới hôm nay (đã gửi ${sentDetailCount} tin chi tiết)`,
-  ];
-  for (const g of groups) {
-    lines.push(`• ${g.follow.label || g.follow.kind}: ${g.ads.length} ad`);
-  }
-  lines.push(`\n🔗 Xem trên web: ${buildSearchLink(groups[0].follow.filters || {})}`);
-  return truncateMsg(lines.join('\n'));
-}
-
 /**
  * Gom tin cho 1 user theo plan. Trả tối đa MAX_MSGS_PER_USER tin.
  * groups: [{ follow, ads }] — ads đã dedupe theo ad_archive_id ở tầng gọi.
  */
 function buildMessagesForUser(plan, groups, totalMatched) {
-  if (plan === 'ultra') {
-    const flat = [];
-    for (const g of groups) {
-      for (const ad of g.ads) flat.push({ ad, follow: g.follow });
-    }
-    flat.sort((a, b) => (b.ad.first_seen || 0) - (a.ad.first_seen || 0));
-    const detail = flat.slice(0, MAX_MSGS_PER_USER - 1);
-    const msgs = detail.map(({ ad, follow }) => buildAdMessage(ad, follow));
-    msgs.push(buildSummaryMessage(groups, totalMatched, detail.length));
-    return msgs;
-  }
-  // unlimited: đúng 1 digest
   return [buildDigestMessage(groups, totalMatched)];
 }
 
@@ -605,7 +580,7 @@ async function runWorker(deps) {
       const link = linksByUser.get(f.user_id);
       if (!link) continue; // chưa kết nối Telegram
       const plan = plans.get(f.user_id);
-      if (plan !== 'unlimited' && plan !== 'ultra') continue; // Free/gói thấp: bỏ qua
+      if (plan !== 'unlimited') continue; // Free/gói thấp: bỏ qua
       const matched = ads.filter((ad) => matchesFollow(ad, f)).slice(0, MAX_MATCHES_PER_FOLLOW);
       if (matched.length === 0) continue;
       if (!perUser.has(f.user_id)) {
@@ -625,7 +600,7 @@ async function runWorker(deps) {
     for (const u of perUser.values()) {
       // Unlimited: tối đa 5 follow (cũ nhất trước — follows đã order created_at asc).
       const groups =
-        u.plan === 'unlimited' ? u.groups.slice(0, PLAN_UNLIMITED_FOLLOWS) : u.groups;
+        u.groups.slice(0, PLAN_UNLIMITED_FOLLOWS);
       // Dedupe ad trùng giữa các follow của cùng 1 user (tính theo ad_archive_id).
       const seen = new Set();
       const dedupedGroups = groups
