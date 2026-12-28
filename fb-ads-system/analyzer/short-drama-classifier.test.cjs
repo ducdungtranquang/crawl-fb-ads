@@ -58,6 +58,32 @@ test('platform, page and URL signals', () => {
   expectEntertainment({ page_name: 'Addictive Dramas', text: 'A secret marriage begins.', link: 'https://example.com/1' });
 });
 
+test('production residual platforms 28/12 are entertainment rank 2', () => {
+  // Mau that con sot sau PR #90: OTHER 1/300, global 2/300, VN 0/300.
+  expectEntertainment({
+    ad_archive_id: '1050628047374735', page_name: 'ShortMax-AIGZ-1',
+    text: 'Nolan menyediakan bus gratis bagi para tetangganya. Namun, Derek menghasut mereka untuk melaporkannya dan menuntut ganti rugi.',
+    link: 'https://w2a.shorttv.live/v6/2/fb02.html?shorttv_adid=359867&language=id',
+  });
+  expectEntertainment({
+    ad_archive_id: '1007329618796513', page_name: 'FD-zhezi0512',
+    text: '(พากย์เสียง) ริบสมบัติลูกทรยศ',
+    link: 'https://promotion.favordrama.com/loadpage/3be83665be8b406789bc89bba361c222.html?pid=metaweb_int&app_code=000002',
+  });
+  expectEntertainment({
+    ad_archive_id: '1024603790257342', page_name: 'นิยายออนไลน์ยอดนิยม',
+    text: 'ช่วงท้ายของงานเลี้ยงประจำปีของบริษัท จู่ๆ พิธีกรก็ชูนาฬิกาจับเวลาขึ้นมา',
+    link: 'https://dynamic.lightreader.com/noah-ssg/wn/766754101/37774912308564205+1+3+facebook',
+  });
+  // Token rieng van bat khi page/link doi subdomain hoac chi con ten nen tang.
+  for (const link of [
+    'https://example.com/favordrama/watch',
+    'https://example.com/lightreader/book',
+    'https://example.com/shortmax/watch',
+    'https://example.com/shorttv/watch',
+  ]) expectEntertainment({ page_name: 'Random Name', text: '', link });
+});
+
 test('multilingual weak signals need two groups', () => {
   expectEntertainment({ page_name: 'Story Page', text: 'Phim ngôn tình mới, xem ngay tập tiếp theo', link: 'https://example.com/1' });
   expectEntertainment({ page_name: 'Mini Series', text: 'A love story drama. Watch now for the next scene.', link: 'https://example.com/2' });
@@ -144,6 +170,12 @@ test('product counterexamples are not hidden', () => {
     page_name: 'Furniture Store', headline: 'Sofa series mới',
     text: 'Sofa giá chỉ 9.990.000đ, giảm giá freeship COD', cta: 'Shop Now',
     link: 'https://furniture.example.com/series/sofa-2026',
+  }, 'ECOM');
+  // Product rescue van thang token moi khi co CTA mua + gia/COD ro rang.
+  expectNotShortDrama({
+    page_name: 'ShortTV Store', headline: 'TV 43 inch xem ShortTV',
+    text: 'Tivi gia chi 5.990.000d, giam gia freeship COD', cta: 'Shop Now',
+    link: 'https://shorttv.example.com/product/tv-43',
   }, 'ECOM');
 });
 
