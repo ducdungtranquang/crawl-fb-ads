@@ -289,6 +289,8 @@ const SHORT_DRAMA_PLATFORM_TOKENS = [
   'joyshort', 'dramapeak', 'reelnowtv', 'honeytvs', 'shortvflix',
   'listencurve', 'wepbook', 'novelreadingstation', 'pomelonovel',
   'moonplaye', 'goodreels', 'reeldrama', 'toonshort', 'velareels',
+  // Test production 28/12: 3 nguon con sot sau PR #90 o OTHER/global.
+  'favordrama', 'lightreader', 'shortmax', 'shorttv',
 ];
 const SHORT_DRAMA_URL_SIGNALS = [
   'book_id=', 'chapter_id=', 'booksadvpage', '/drama/', '/dramas/',
