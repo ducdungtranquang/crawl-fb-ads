@@ -11,6 +11,7 @@
  */
 
 const crypto = require('crypto');
+const { optimizeThumbnail } = require('../../crawler/thumbnail-optimize');
 
 const ACCOUNT_ID = process.env.R2_ACCOUNT_ID || '';
 const ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || '';
@@ -79,11 +80,12 @@ async function uploadThumbnailToR2(buffer, key) {
     return null;
   }
   try {
+    const optimized = await optimizeThumbnail(buffer);
     await s3.send(new PutObjectCommand({
       Bucket: BUCKET,
-      Key: key,
-      Body: buffer,
-      ContentType: 'image/jpeg',
+      Key: key, // giữ key .jpg tương thích has_real_thumbnail; ContentType theo nội dung thật
+      Body: optimized.buffer,
+      ContentType: optimized.contentType,
       CacheControl: 'public, max-age=31536000, immutable',
     }));
     return r2PublicUrl(key);

@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
 const { MongoClient } = require('mongodb');
+const { optimizeThumbnail } = require('./thumbnail-optimize');
 
 process.removeAllListeners('warning');
 process.on('warning', (warning) => {
@@ -118,8 +119,9 @@ async function downloadThumbnail(page, imageUrl, adId) {
     try {
         const response = await page.request.get(imageUrl);
         if (!response.ok()) return null;
-        const buffer = await response.body();
-        const fileName = `${adId}.jpg`;
+        const rawBuffer = await response.body();
+        const { buffer } = await optimizeThumbnail(rawBuffer);
+        const fileName = `${adId}.jpg`; // giữ key .jpg cho tương thích analyzer/FE, nội dung WebP
         const filePath = path.join(STORAGE_PATH, fileName);
         await fs.promises.writeFile(filePath, buffer);
         return `/images/${fileName}`;
