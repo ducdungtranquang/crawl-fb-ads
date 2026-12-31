@@ -16,6 +16,7 @@
 //
 // Ad cu thieu thumbnail duoc crawl lai thu lay (xem saveAdAndDetailDirectly
 // trong crawler.js), nen khi R2 bat lai thi anh duoc lap dan.
+const { optimizeThumbnail } = require('./thumbnail-optimize');
 const { uploadThumbnailToR2, r2ThumbnailExists, thumbnailKeyFor, r2PublicUrl, isR2Enabled, getR2Status } = require('./r2-upload');
 
 // Rut gon URL anh de log: chi giu origin + pathname, bo query (chua token
@@ -45,7 +46,8 @@ async function downloadThumbnail(page, imageUrl, adId) {
             console.warn(`[thumb] Ad ${adId}: tải ảnh lỗi HTTP ${response.status()} (${shortUrl(imageUrl)})`);
             return { local: null, r2: null };
         }
-        const buffer = await response.body();
+        const rawBuffer = await response.body();
+        const { buffer } = await optimizeThumbnail(rawBuffer);
         let r2Url = await uploadThumbnailToR2(buffer, key);
         if (!r2Url) {
             // Upload loi nhat thoi (mang chap chon) — thu lai 1 lan sau 1s.
